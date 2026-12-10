@@ -9,6 +9,24 @@ const DEFAULT_STATE = {
     enabled: true
 };
 
+async function ensureHudDefaultDisabled() {
+    try {
+        const stored = await browser.storage.local.get(STORAGE_KEYS);
+        const updates = migrateDefaultHudOff(stored);
+        if (updates) {
+            await browser.storage.local.set(updates);
+        }
+    } catch (e) {
+        console.error('Video Enhancer HUD Migration Error:', e);
+    }
+}
+
+browser.runtime?.onInstalled?.addListener(() => {
+    ensureHudDefaultDisabled();
+});
+
+ensureHudDefaultDisabled();
+
 function getHostname(url) {
     if (!url) return null;
     try {
@@ -44,40 +62,49 @@ function updateBadge(enabled, tabId, isSiteOverride = false) {
     }
 }
 
-async function updateBadgeForTab(tabId) {
+function applyBadgeToTab(tab, stored) {
+    if (!tab || !tab.id || !tab.url || !stored) return;
+
+    const hostname = getHostname(tab.url);
+    let enabled = stored.enabled !== undefined ? stored.enabled : DEFAULT_STATE.enabled;
+    let isSiteOverride = false;
+
+    if (hostname && stored.siteSettings && stored.siteSettings[hostname]) {
+        const siteEnabled = stored.siteSettings[hostname].enabled ?? true;
+        if (siteEnabled !== enabled || (siteEnabled && !enabled)) {
+            isSiteOverride = true;
+        }
+        enabled = siteEnabled;
+    }
+
+    updateBadge(enabled, tab.id, isSiteOverride);
+}
+
+async function updateBadgeForTab(tabId, cachedTab = null, cachedStored = null) {
     try {
         const [tab, stored] = await Promise.all([
-            browser.tabs.get(tabId),
-            browser.storage.local.get(STORAGE_KEYS)
+            cachedTab ? Promise.resolve(cachedTab) : browser.tabs.get(tabId),
+            cachedStored ? Promise.resolve(cachedStored) : browser.storage.local.get(STORAGE_KEYS)
         ]);
-
-        if (!tab || !tab.url) return;
-
-        const hostname = getHostname(tab.url);
-        let enabled = stored.enabled !== undefined ? stored.enabled : DEFAULT_STATE.enabled;
-        let isSiteOverride = false;
-
-        if (hostname && stored.siteSettings && stored.siteSettings[hostname]) {
-            const siteEnabled = stored.siteSettings[hostname].enabled ?? true;
-
-            if (siteEnabled !== enabled || (siteEnabled && !enabled)) {
-                isSiteOverride = true;
-            }
-            enabled = siteEnabled;
-        }
-
-        updateBadge(enabled, tabId, isSiteOverride);
+        applyBadgeToTab(tab, stored);
     } catch (e) {
         console.error('Video Enhancer Badge Update Error:', e);
     }
 }
 
 async function updateAllTabs() {
-    const tabs = await browser.tabs.query({});
-    for (const tab of tabs) {
-        if (tab.id) {
-            updateBadgeForTab(tab.id);
+    try {
+        const [tabs, stored] = await Promise.all([
+            browser.tabs.query({}),
+            browser.storage.local.get(STORAGE_KEYS)
+        ]);
+        for (const tab of tabs) {
+            if (tab.id) {
+                applyBadgeToTab(tab, stored);
+            }
         }
+    } catch (e) {
+        console.error('Video Enhancer UpdateAllTabs Error:', e);
     }
 }
 
@@ -107,6 +134,7 @@ browser.commands.onCommand.addListener(async (command) => {
             stored.siteSettings[hostname].enabled = newEnabled;
             await browser.storage.local.set({ siteSettings: stored.siteSettings });
         } else {
+            stored.enabled = newEnabled;
             await browser.storage.local.set({ enabled: newEnabled });
         }
 
@@ -120,14 +148,14 @@ browser.commands.onCommand.addListener(async (command) => {
             ignoreStorage: true
         }).catch(() => {});
 
-        updateBadgeForTab(tab.id);
+        applyBadgeToTab(tab, stored);
     } catch (e) {
         console.error('Video Enhancer Toggle Error:', e);
     }
 });
 
 browser.storage.onChanged.addListener((changes, area) => {
-    if (area === 'local') {
+    if (area === 'local' && (changes.enabled !== undefined || changes.siteSettings !== undefined)) {
         updateAllTabs();
     }
 });
@@ -138,13 +166,13 @@ browser.tabs.onActivated.addListener((activeInfo) => {
 
 browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === 'complete' || changeInfo.url) {
-        updateBadgeForTab(tabId);
+        updateBadgeForTab(tabId, tab);
     }
 });
 
 browser.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
     if (tabs[0] && tabs[0].id) {
-        updateBadgeForTab(tabs[0].id);
+        updateBadgeForTab(tabs[0].id, tabs[0]);
     }
 });
 

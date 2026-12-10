@@ -19,7 +19,10 @@ let state = {
     aspectRatio: 'default',
     audioBoost: 100,
     audioCompressor: false,
-    themeColor: '#ff9800'
+    themeColor: '#ff9800',
+    enableHud: false,
+    globalPaused: false,
+    popupSize: 'compact'
 };
 
 function debounce(func, wait) {
@@ -102,20 +105,38 @@ async function loadState() {
 
         state.hostname = hostname;
         state.siteSettings = stored.siteSettings || {};
+        let siteSettingsChanged = false;
+        // Global-only keys should never be copied into per-site settings.
+        const globalOnlyKeys = GLOBAL_ONLY_KEYS;
+        for (const host of Object.keys(state.siteSettings)) {
+            const entry = state.siteSettings[host];
+            if (!entry || typeof entry !== 'object') continue;
+            for (const key of globalOnlyKeys) {
+                if (Object.prototype.hasOwnProperty.call(entry, key)) {
+                    delete entry[key];
+                    siteSettingsChanged = true;
+                }
+            }
+        }
+        if (siteSettingsChanged) {
+            browser.storage.local.set({ siteSettings: state.siteSettings }).catch(console.error);
+        }
+
         state.presetNames = { ...DEFAULT_PRESET_NAMES, ...(stored.presetNames || {}) };
         state.themeColor = stored.themeColor || '#ff9800';
         applyThemeColor(state.themeColor, false);
+        state.popupSize = stored.popupSize || 'compact';
+        applyPopupSize(state.popupSize, false);
+        state.globalPaused = Boolean(stored.globalPaused);
 
-        if (stored.presetVersion !== '3.6.0' && stored.presetVersion !== '3.6.1' && stored.presetVersion !== '3.6.2' && stored.presetVersion !== '3.6.3') {
-            stored.presets = validateAllPresets(stored.presets, stored.presetVersion);
-            stored.presetVersion = '3.6.3';
-            browser.storage.local.set({
-                presetVersion: '3.6.3',
-                presets: stored.presets
-            }).catch(console.error);
-        } else if (stored.presetVersion !== '3.6.3') {
-            stored.presetVersion = '3.6.3';
-            browser.storage.local.set({ presetVersion: '3.6.3' }).catch(console.error);
+        const presetMigration = migratePresetVersion(stored);
+        if (presetMigration) {
+            browser.storage.local.set(presetMigration).catch(console.error);
+        }
+
+        const hudMigration = migrateDefaultHudOff(stored);
+        if (hudMigration) {
+            browser.storage.local.set(hudMigration).catch(console.error);
         }
 
         loadSettingsFromData(stored);
@@ -125,21 +146,26 @@ async function loadState() {
             enableImages: state.enableImages,
             activePreset: currentPresetName,
             presets: deepClone(state.presets),
-            presetVersion: '3.6.3',
+            presetVersion: PRESET_VERSION,
             performanceMode: state.performanceMode,
             aspectRatio: state.aspectRatio,
             audioBoost: state.audioBoost,
             audioCompressor: state.audioCompressor,
-            enableHud: state.enableHud
+            enableHud: state.enableHud,
+            globalPaused: state.globalPaused,
+            themeColor: state.themeColor,
+            popupSize: state.popupSize
         };
 
         if (hostname && state.siteSettings[hostname]) {
             currentScope = 'site';
             const globalEnableImages = state.enableImages;
+            const globalEnableHud = state.enableHud;
             loadSettingsFromData(state.siteSettings[hostname]);
             if (state.siteSettings[hostname].enableImages === undefined) {
                 state.enableImages = globalEnableImages;
             }
+            state.enableHud = globalEnableHud;
             if (state.siteSettings[hostname].performanceMode === undefined && isPerformanceDefaultHost(hostname)) {
                 state.performanceMode = true;
             }
@@ -152,7 +178,7 @@ async function loadState() {
         const siteLabel = document.getElementById('tab-site-label');
         const siteTab = document.getElementById('tab-site');
         if (siteLabel && siteTab) {
-            siteLabel.textContent = hostname ? hostname.toUpperCase() : 'NO SITE';
+            siteLabel.textContent = hostname || 'No site';
             siteTab.disabled = !hostname;
         }
 
@@ -160,7 +186,7 @@ async function loadState() {
         console.error('Video Enhancer Load State Error:', e);
         state.enabled = true;
         state.enableImages = false;
-        state.enableHud = true;
+        state.enableHud = false;
         currentPresetName = DEFAULT_ACTIVE_PRESET;
         state.presets = deepClone(PRESET_DEFAULTS);
     }
@@ -173,7 +199,7 @@ function loadSettingsFromData(data) {
     state.aspectRatio = data.aspectRatio || 'default';
     state.audioBoost = parseInt(data.audioBoost || 100, 10);
     state.audioCompressor = data.audioCompressor ?? false;
-    state.enableHud = data.enableHud ?? true;
+    state.enableHud = Boolean(data.enableHud);
 
     if (data.activePreset === 'warm') {
         currentPresetName = 'image';
@@ -182,7 +208,7 @@ function loadSettingsFromData(data) {
     }
 
     if (data.presets) {
-        state.presets = validateAllPresets(data.presets, data.presetVersion || '3.6.3');
+        state.presets = validateAllPresets(data.presets, data.presetVersion || PRESET_VERSION);
     } else {
         state.presets = deepClone(PRESET_DEFAULTS);
     }
@@ -198,13 +224,18 @@ function saveState() {
         enableImages: state.enableImages,
         activePreset: currentPresetName,
         presets: state.presets,
-        presetVersion: '3.6.3',
+        presetVersion: PRESET_VERSION,
         performanceMode: state.performanceMode,
         aspectRatio: state.aspectRatio,
         audioBoost: state.audioBoost,
         audioCompressor: state.audioCompressor,
         presetNames: state.presetNames,
-        enableHud: state.enableHud ?? true
+        enableHud: Boolean(state.enableHud),
+        globalPaused: Boolean(state.globalPaused),
+        hudDefaultOffMigrated: true,
+        hudDefaultOffMigratedV2: true,
+        themeColor: state.themeColor || '#ff9800',
+        popupSize: state.popupSize || 'compact'
     };
 
     if (currentScope === 'global') {
@@ -212,10 +243,15 @@ function saveState() {
         state.globalSettings = deepClone(data);
     } else if (currentScope === 'site' && state.hostname) {
         if (!state.siteSettings) state.siteSettings = {};
-        state.siteSettings[state.hostname] = data;
+        const siteData = deepClone(data);
+        // Global-only keys should never be copied into per-site settings.
+        const globalOnlyKeys = GLOBAL_ONLY_KEYS;
+        for (const key of globalOnlyKeys) delete siteData[key];
+        state.siteSettings[state.hostname] = siteData;
         browser.storage.local.set({
             siteSettings: state.siteSettings,
-            enableImages: state.enableImages
+            enableImages: state.enableImages,
+            globalPaused: Boolean(state.globalPaused)
         }).catch(console.error);
     }
 
@@ -227,6 +263,7 @@ function switchScope(newScope) {
     if (newScope === 'site' && !state.hostname) return;
 
     currentScope = newScope;
+    const globalEnableHud = Boolean(state.enableHud);
 
     if (newScope === 'site') {
         const siteData = state.siteSettings[state.hostname];
@@ -245,9 +282,11 @@ function switchScope(newScope) {
                 state.performanceMode = true;
             }
         }
+        state.enableHud = globalEnableHud;
     } else {
         if (state.globalSettings) {
             loadSettingsFromData(state.globalSettings);
+            state.enableHud = globalEnableHud;
         } else {
             loadState();
             return;
@@ -257,26 +296,32 @@ function switchScope(newScope) {
     broadcastChanges();
 }
 
-function resetSiteOverride() {
-    if (state.hostname && state.siteSettings[state.hostname]) {
-        delete state.siteSettings[state.hostname];
-        browser.storage.local.set({ siteSettings: state.siteSettings }).catch(console.error);
+function updateFooterStatus() {
+    const statusWrap = document.getElementById('footer-status');
+    const statusText = document.getElementById('footer-status-text');
+    if (!statusWrap || !statusText) return;
 
-        if (state.globalSettings) {
-            loadSettingsFromData(state.globalSettings);
-            if (isPerformanceDefaultHost(state.hostname)) {
-                state.performanceMode = true;
-            }
-        }
-        updateAllUI();
-        broadcastChanges();
-        showToast('SITE OVERRIDE REMOVED');
+    if (state.globalPaused) {
+        statusWrap.classList.add('is-off');
+        statusText.textContent = 'Paused · Global';
+    } else if (!state.enabled) {
+        statusWrap.classList.add('is-off');
+        statusText.textContent = 'Bypassed';
+    } else {
+        statusWrap.classList.remove('is-off');
+        statusText.textContent = 'Active';
     }
 }
 
 function updateToggleUI() {
     const toggle = document.getElementById('enabled-toggle');
-    if (toggle) toggle.checked = state.enabled;
+    if (toggle) {
+        toggle.checked = state.enabled;
+        toggle.disabled = Boolean(state.globalPaused);
+    }
+
+    const pauseToggle = document.getElementById('global-pause-toggle');
+    if (pauseToggle) pauseToggle.checked = Boolean(state.globalPaused);
 
     const imgToggle = document.getElementById('images-toggle');
     if (imgToggle) imgToggle.checked = state.enableImages;
@@ -288,10 +333,13 @@ function updateToggleUI() {
     if (compToggle) compToggle.checked = state.audioCompressor;
 
     const hudToggle = document.getElementById('hud-toggle');
-    if (hudToggle) hudToggle.checked = state.enableHud ?? true;
+    if (hudToggle) hudToggle.checked = Boolean(state.enableHud);
 
     const aspectSelect = document.getElementById('aspectRatio');
     if (aspectSelect) aspectSelect.value = state.aspectRatio || 'default';
+
+    const sizeSelect = document.getElementById('popupSize');
+    if (sizeSelect) sizeSelect.value = state.popupSize || 'compact';
 
     const audioSlider = document.getElementById('audioBoost');
     if (audioSlider) {
@@ -300,6 +348,8 @@ function updateToggleUI() {
         const audioVal = document.getElementById('audioBoost-value');
         if (audioVal) audioVal.textContent = `${state.audioBoost}%`;
     }
+
+    updateFooterStatus();
 }
 
 function renderPresetButtons() {
@@ -312,18 +362,16 @@ function renderPresetButtons() {
 
     allKeys.forEach(key => {
         const isCustom = !PRESET_DEFAULTS[key];
-        const displayName = (state.presetNames[key] || DEFAULT_PRESET_NAMES[key] || key).toUpperCase();
+        const displayName = state.presetNames[key] || DEFAULT_PRESET_NAMES[key] || key;
 
         const item = document.createElement('div');
         item.className = `preset-item ${isCustom ? 'custom-item' : ''}`;
         item.dataset.preset = key;
 
         const btn = document.createElement('button');
-        btn.className = `skew-btn preset-btn ${key === currentPresetName ? 'active' : ''}`;
-        const span = document.createElement('span');
-        span.className = 'unskew';
-        span.textContent = displayName;
-        btn.appendChild(span);
+        btn.type = 'button';
+        btn.className = `preset-btn ${key === currentPresetName ? 'active' : ''}`;
+        btn.textContent = displayName;
         btn.title = 'Click to activate · Right-click to rename';
         btn.addEventListener('click', handlePresetClick);
         btn.addEventListener('contextmenu', handlePresetRightClick);
@@ -332,9 +380,11 @@ function renderPresetButtons() {
 
         if (isCustom) {
             const delBtn = document.createElement('button');
+            delBtn.type = 'button';
             delBtn.className = 'preset-action-btn preset-delete';
             delBtn.title = 'Delete custom preset';
-            delBtn.innerHTML = '<svg viewBox="0 0 24 24" style="width:9px;height:9px;stroke:currentColor;stroke-width:2.5;stroke-linecap:round;fill:none;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+            delBtn.setAttribute('aria-label', `Delete custom preset ${displayName}`);
+            delBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" style="width:9px;height:9px;stroke:currentColor;stroke-width:2.5;stroke-linecap:round;fill:none;"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
             delBtn.addEventListener('click', (e) => handlePresetDelete(e, key));
             item.appendChild(delBtn);
         }
@@ -375,7 +425,7 @@ function handleCreateCustomPreset() {
     saveState();
     updateAllUI();
     broadcastChanges();
-    showToast(`CREATED "${newName.toUpperCase()}"`);
+    showToast(`Created "${newName}"`);
 }
 
 function handlePresetDelete(e, key) {
@@ -391,7 +441,7 @@ function handlePresetDelete(e, key) {
     saveState();
     updateAllUI();
     broadcastChanges();
-    showToast('PRESET DELETED');
+    showToast('Preset deleted');
 }
 
 function handleResetActivePreset() {
@@ -404,14 +454,14 @@ function handleResetActivePreset() {
         browser.storage.local.set({ presetNames: state.presetNames }).catch(console.error);
     }
 
-    updatePresetButtonsUI();
+    renderPresetButtons();
     updateSlidersUI();
     updateSelectsUI();
     broadcastChanges();
     saveState();
 
-    const displayName = (state.presetNames[currentPresetName] || defaultName).toUpperCase();
-    showToast(`RESET ${displayName} TO DEFAULT`);
+    const displayName = state.presetNames[currentPresetName] || defaultName;
+    showToast(`Reset ${displayName} to defaults`);
 }
 
 function updateSlidersUI() {
@@ -470,9 +520,9 @@ function updateWarmthModeState() {
 function updateValueDisplay(key, value, el) {
     if (!el) return;
     if (key === 'warmth') el.textContent = `${value > 0 ? '+' : ''}${value}°`;
-    else if (key === 'tint') el.textContent = `${value > 0 ? '+' : ''}${value}`;
+    else if (key === 'tint') el.textContent = value === 0 ? 'Off' : `${value > 0 ? '+' : ''}${value}`;
     else if (key === 'sharpness' || key === 'shadowBoost' || key === 'highlights' || key === 'vibrance') {
-        el.textContent = value === 0 ? 'OFF' : `${value}%`;
+        el.textContent = value === 0 ? 'Off' : `${value}%`;
     } else {
         el.textContent = `${value}%`;
     }
@@ -488,24 +538,34 @@ function updateSliderFill(slider) {
     slider.style.background = `linear-gradient(to right,
         var(--accent-color) 0%,
         var(--accent-color) ${pct}%,
-        #1c1c24 ${pct}%,
-        #1c1c24 100%)`;
+        #262632 ${pct}%,
+        #262632 100%)`;
+}
+
+function updateMasterToggleLabel() {
+    const labelText = state.globalPaused
+        ? 'Globally paused'
+        : (currentScope === 'site' ? 'Enable on this site' : 'Enable by default everywhere');
+    const wrap = document.getElementById('enabled-toggle-wrap');
+    const toggle = document.getElementById('enabled-toggle');
+
+    if (wrap) {
+        wrap.title = labelText;
+        wrap.setAttribute('aria-label', labelText);
+    }
+    if (toggle) toggle.title = labelText;
 }
 
 function updateTabsUI() {
     document.getElementById('tab-global')?.classList.toggle('active', currentScope === 'global');
     document.getElementById('tab-site')?.classList.toggle('active', currentScope === 'site');
+    updateMasterToggleLabel();
 
-    const resetSiteBtn = document.getElementById('btn-reset-site');
     const siteTab = document.getElementById('tab-site');
     const hasSiteOverride = Boolean(state.hostname && state.siteSettings && state.siteSettings[state.hostname]);
 
     if (siteTab) {
         siteTab.classList.toggle('has-override', hasSiteOverride && currentScope !== 'site');
-    }
-
-    if (resetSiteBtn) {
-        resetSiteBtn.classList.toggle('visible', hasSiteOverride && currentScope === 'site');
     }
 }
 
@@ -518,9 +578,27 @@ function updateAllUI() {
 }
 
 function toggleEnabled(e) {
+    if (state.globalPaused) {
+        e.target.checked = state.enabled;
+        showToast('Globally paused');
+        return;
+    }
     state.enabled = e.target.checked;
+    updateFooterStatus();
     saveState();
     broadcastChanges();
+}
+
+function toggleGlobalPause(e) {
+    const isPaused = Boolean(e.target.checked);
+    state.globalPaused = isPaused;
+    if (state.globalSettings) {
+        state.globalSettings.globalPaused = isPaused;
+    }
+    browser.storage.local.set({ globalPaused: isPaused }).catch(console.error);
+    updateAllUI();
+    broadcastChanges();
+    showToast(isPaused ? 'Paused everywhere' : 'Resumed everywhere');
 }
 
 function toggleImagesEnabled(e) {
@@ -541,15 +619,16 @@ function toggleImagesEnabled(e) {
     }
     saveState();
     broadcastChanges();
-    showToast(isChecked ? 'IMAGE ENHANCE ON' : 'IMAGE ENHANCE OFF');
+    showToast(isChecked ? 'Image enhance on' : 'Image enhance off');
 }
 
 function togglePerformanceMode(e) {
     state.performanceMode = e.target.checked;
     updateSlidersUI();
+    updateFooterStatus();
     saveState();
     broadcastChanges();
-    showToast(state.performanceMode ? 'PERFORMANCE MODE ON' : 'QUALITY MODE ON');
+    showToast(state.performanceMode ? 'Performance mode on' : 'Quality mode on');
 }
 
 function toggleCompressor(e) {
@@ -561,6 +640,14 @@ function toggleCompressor(e) {
 function toggleHud(e) {
     const isChecked = e.target.checked;
     state.enableHud = isChecked;
+    if (state.globalSettings) {
+        state.globalSettings.enableHud = isChecked;
+    }
+    browser.storage.local.set({
+        enableHud: isChecked,
+        hudDefaultOffMigrated: true,
+        hudDefaultOffMigratedV2: true
+    }).catch(console.error);
     saveState();
     broadcastChanges();
 
@@ -573,7 +660,7 @@ function toggleHud(e) {
         });
     }
 
-    showToast(isChecked ? 'VIDEO HUD ENABLED' : 'VIDEO HUD DISABLED');
+    showToast(isChecked ? 'HUD enabled' : 'HUD disabled');
 }
 
 function handleAspectChange(e) {
@@ -632,7 +719,7 @@ function handlePresetRightClick(e) {
 
         state.presetNames[key] = newName;
         browser.storage.local.set({ presetNames: state.presetNames }).catch(console.error);
-        updatePresetButtonsUI();
+        renderPresetButtons();
     };
 
     input.addEventListener('keydown', (ev) => {
@@ -762,16 +849,20 @@ function broadcastChanges() {
     const payload = {
         type: 'UPDATE_SETTINGS',
         settings: {
-            enabled: state.enabled,
+            enabled: state.globalPaused ? false : state.enabled,
+            globalPaused: Boolean(state.globalPaused),
             enableImages: state.enableImages,
             activePreset: currentPresetName,
             presets: state.presets,
-            presetVersion: '3.6.3',
+            presetNames: state.presetNames,
+            presetVersion: PRESET_VERSION,
             performanceMode: state.performanceMode,
             aspectRatio: state.aspectRatio,
             audioBoost: state.audioBoost,
             audioCompressor: state.audioCompressor,
-            enableHud: state.enableHud ?? true
+            enableHud: Boolean(state.enableHud),
+            themeColor: state.themeColor || '#ff9800',
+            popupSize: state.popupSize || 'compact'
         },
         ignoreStorage: true
     };
@@ -801,7 +892,9 @@ function handleSelectChange(e) {
 
 function switchCategory(targetViewId) {
     document.querySelectorAll('.category-tab').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.target === targetViewId);
+        const isActive = btn.dataset.target === targetViewId;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
     });
     document.querySelectorAll('.category-view').forEach(view => {
         view.classList.toggle('hidden', view.id !== targetViewId);
@@ -810,7 +903,9 @@ function switchCategory(targetViewId) {
 
 function switchSubTab(subTarget) {
     document.querySelectorAll('.subtab-btn').forEach(btn => {
-        btn.classList.toggle('active', btn.dataset.sub === subTarget);
+        const isActive = btn.dataset.sub === subTarget;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-selected', String(isActive));
     });
     document.querySelectorAll('.adjust-subview').forEach(view => {
         view.classList.toggle('hidden', view.id !== subTarget);
@@ -827,14 +922,42 @@ function exportSettings() {
         a.click();
         URL.revokeObjectURL(url);
 
-        showToast('SETTINGS EXPORTED');
+        showToast('Settings exported');
     }).catch(err => {
         console.error('Export error:', err);
-        showToast('EXPORT FAILED');
+        showToast('Export failed');
     });
 }
 
-function importSettings() {
+async function applyImportedJson(text) {
+    const data = JSON.parse(text);
+
+    if (data.presets) {
+        data.presets = validateAllPresets(data.presets, data.presetVersion || PRESET_VERSION);
+    }
+    data.presetVersion = PRESET_VERSION;
+    if (data.presetNames) {
+        const cleaned = {};
+        for (const [k, v] of Object.entries(data.presetNames)) {
+            if (typeof v === 'string') {
+                cleaned[k] = v.slice(0, 30);
+            }
+        }
+        data.presetNames = cleaned;
+    }
+    if (data.activePreset && !data.presets?.[data.activePreset] && !PRESET_DEFAULTS[data.activePreset]) {
+        data.activePreset = DEFAULT_ACTIVE_PRESET;
+    }
+    migrateDefaultHudOff(data);
+
+    await browser.storage.local.set(data);
+    await loadState();
+    updateAllUI();
+    broadcastChanges();
+    showToast('Settings imported');
+}
+
+function openFileImportPicker() {
     const input = document.createElement('input');
     input.type = 'file';
     input.accept = '.json';
@@ -842,41 +965,26 @@ function importSettings() {
     input.addEventListener('change', async (e) => {
         const file = e.target.files[0];
         if (!file) return;
-
         try {
             const text = await file.text();
-            const data = JSON.parse(text);
-
-            if (data.presets) {
-                data.presets = validateAllPresets(data.presets, data.presetVersion || '3.6.3');
-            }
-            data.presetVersion = '3.6.3';
-            if (data.presetNames) {
-                const cleaned = {};
-                for (const [k, v] of Object.entries(data.presetNames)) {
-                    if (typeof v === 'string') {
-                        cleaned[k] = v.slice(0, 30);
-                    }
-                }
-                data.presetNames = cleaned;
-            }
-            if (data.activePreset && !data.presets?.[data.activePreset] && !PRESET_DEFAULTS[data.activePreset]) {
-                data.activePreset = DEFAULT_ACTIVE_PRESET;
-            }
-
-            await browser.storage.local.set(data);
-            await loadState();
-            updateAllUI();
-            broadcastChanges();
-
-            showToast('SETTINGS IMPORTED');
+            await applyImportedJson(text);
         } catch (err) {
             console.error('Import error:', err);
-            showToast('INVALID SETTINGS');
+            showToast('Invalid settings file');
         }
     });
 
     input.click();
+}
+
+function importSettings() {
+    const isFirefox = typeof navigator !== 'undefined' && navigator.userAgent.includes('Firefox');
+    const inImportTab = window.location.search.includes('import=1');
+    if (isFirefox && !inImportTab && typeof browser !== 'undefined' && browser.tabs?.create && browser.runtime?.getURL) {
+        browser.tabs.create({ url: browser.runtime.getURL('popup.html?import=1') }).catch(console.error);
+        return;
+    }
+    openFileImportPicker();
 }
 
 let toastTimeout = null;
@@ -906,33 +1014,103 @@ function getContrastColor(hexColor) {
     return yiq >= 140 ? '#000000' : '#ffffff';
 }
 
-function applyThemeColor(color, shouldSave = false) {
+function hexToHsl(hex) {
+    let c = (hex || '#ff9800').replace('#', '');
+    if (c.length === 3) c = c.split('').map(x => x + x).join('');
+    const r = (parseInt(c.substring(0, 2), 16) || 0) / 255;
+    const g = (parseInt(c.substring(2, 4), 16) || 0) / 255;
+    const b = (parseInt(c.substring(4, 6), 16) || 0) / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b);
+    let h = 0, s = 0;
+    const l = (max + min) / 2;
+    if (max !== min) {
+        const d = max - min;
+        s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+        if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+        else if (max === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h /= 6;
+    }
+    return { h: Math.round(h * 360), s: Math.round(s * 100), l: Math.round(l * 100) };
+}
+
+function hslToHex(h, s, l) {
+    s /= 100;
+    l /= 100;
+    const k = n => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = n => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))))).toString(16).padStart(2, '0');
+    return `#${f(0)}${f(8)}${f(4)}`;
+}
+
+function syncHslSlidersFromHex(hex) {
+    const { h, s, l } = hexToHsl(hex);
+    const clampedL = Math.max(20, Math.min(85, l));
+    const hEl = document.getElementById('hsl-hue');
+    const sEl = document.getElementById('hsl-sat');
+    const lEl = document.getElementById('hsl-lit');
+    if (hEl) hEl.value = h;
+    if (sEl) sEl.value = s;
+    if (lEl) lEl.value = clampedL;
+    const hVal = document.getElementById('hsl-hue-val');
+    const sVal = document.getElementById('hsl-sat-val');
+    const lVal = document.getElementById('hsl-lit-val');
+    if (hVal) hVal.textContent = `${h}°`;
+    if (sVal) sVal.textContent = `${s}%`;
+    if (lVal) lVal.textContent = `${clampedL}%`;
+}
+
+function applyThemeColor(color, shouldSave = false, notifyToast = true) {
     if (!color) return;
     state.themeColor = color;
     const textColor = getContrastColor(color);
     document.documentElement.style.setProperty('--accent-color', color);
     document.documentElement.style.setProperty('--accent-text', textColor);
+    document.body.style.setProperty('--accent-color', color);
+    document.body.style.setProperty('--accent-text', textColor);
 
     const norm = color.toLowerCase();
     document.querySelectorAll('.theme-swatch').forEach(sw => {
         sw.classList.toggle('active', (sw.dataset.color || '').toLowerCase() === norm);
     });
 
-    const picker = document.getElementById('theme-color-picker');
-    if (picker && picker.value.toLowerCase() !== norm) {
-        picker.value = norm;
-    }
+    syncHslSlidersFromHex(norm);
 
     const dot = document.getElementById('theme-custom-dot');
     if (dot) {
         dot.style.background = color;
     }
 
-    document.querySelectorAll('input[type="range"]').forEach(updateSliderFill);
+    const hexLabel = document.getElementById('theme-hex-label');
+    if (hexLabel) {
+        hexLabel.textContent = norm.toUpperCase();
+    }
+
+    document.querySelectorAll('input[type="range"]:not(.hsl-hue-bar)').forEach(updateSliderFill);
 
     if (shouldSave) {
         browser.storage.local.set({ themeColor: color }).catch(console.error);
-        showToast('THEME UPDATED');
+        broadcastChanges();
+        if (notifyToast) {
+            showToast('Theme updated');
+        }
+    }
+}
+
+function applyPopupSize(size, shouldSave = false) {
+    const validSizes = ['compact', 'comfortable', 'large'];
+    const resolved = validSizes.includes(size) ? size : 'compact';
+    state.popupSize = resolved;
+    document.body.classList.remove('size-compact', 'size-comfortable', 'size-large');
+    document.body.classList.add(`size-${resolved}`);
+    const select = document.getElementById('popupSize');
+    if (select && select.value !== resolved) select.value = resolved;
+    if (shouldSave) {
+        browser.storage.local.set({ popupSize: resolved }).catch(console.error);
+        if (state.globalSettings) {
+            state.globalSettings.popupSize = resolved;
+        }
+        showToast(resolved === 'large' ? 'Size: Large (420px)' : (resolved === 'comfortable' ? 'Size: Comfortable (380px)' : 'Size: Compact (340px)'));
     }
 }
 
@@ -946,11 +1124,13 @@ async function checkRestrictedPage() {
 
 function attachEventListeners() {
     document.getElementById('enabled-toggle')?.addEventListener('change', toggleEnabled);
+    document.getElementById('global-pause-toggle')?.addEventListener('change', toggleGlobalPause);
     document.getElementById('images-toggle')?.addEventListener('change', toggleImagesEnabled);
     document.getElementById('performance-toggle')?.addEventListener('change', togglePerformanceMode);
     document.getElementById('compressor-toggle')?.addEventListener('change', toggleCompressor);
     document.getElementById('hud-toggle')?.addEventListener('change', toggleHud);
     document.getElementById('aspectRatio')?.addEventListener('change', handleAspectChange);
+    document.getElementById('popupSize')?.addEventListener('change', (e) => applyPopupSize(e.target.value, true));
     document.getElementById('audioBoost')?.addEventListener('input', handleAudioBoostInput);
 
     SLIDER_KEYS.forEach(k => {
@@ -1009,11 +1189,6 @@ function attachEventListeners() {
 
     document.getElementById('tab-global')?.addEventListener('click', () => switchScope('global'));
     document.getElementById('tab-site')?.addEventListener('click', () => switchScope('site'));
-    document.getElementById('btn-reset-site')?.addEventListener('click', (e) => {
-        e.stopPropagation();
-        resetSiteOverride();
-    });
-
     document.querySelectorAll('.category-tab').forEach(btn => {
         btn.addEventListener('click', () => switchCategory(btn.dataset.target));
     });
@@ -1028,22 +1203,79 @@ function attachEventListeners() {
         });
     });
 
-    const colorPicker = document.getElementById('theme-color-picker');
-    if (colorPicker) {
-        colorPicker.addEventListener('input', (e) => applyThemeColor(e.target.value, false));
-        colorPicker.addEventListener('change', (e) => applyThemeColor(e.target.value, true));
+    const customColorBtn = document.getElementById('btn-custom-color');
+    const customColorPanel = document.getElementById('custom-color-panel');
+    if (customColorBtn && customColorPanel) {
+        customColorBtn.addEventListener('click', () => {
+            const isHidden = customColorPanel.classList.toggle('hidden');
+            customColorBtn.setAttribute('aria-expanded', String(!isHidden));
+        });
     }
+
+    const onHslChange = (notifyToast) => {
+        const h = parseInt(document.getElementById('hsl-hue')?.value ?? 36, 10);
+        const s = parseInt(document.getElementById('hsl-sat')?.value ?? 100, 10);
+        const l = parseInt(document.getElementById('hsl-lit')?.value ?? 50, 10);
+        applyThemeColor(hslToHex(h, s, l), true, notifyToast);
+    };
+    ['hsl-hue', 'hsl-sat', 'hsl-lit'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', () => onHslChange(false));
+            el.addEventListener('change', () => onHslChange(true));
+        }
+    });
 
     document.getElementById('btn-reset-preset')?.addEventListener('click', handleResetActivePreset);
     document.getElementById('preset-add-btn')?.addEventListener('click', handleCreateCustomPreset);
     document.getElementById('btn-export')?.addEventListener('click', exportSettings);
     document.getElementById('btn-import')?.addEventListener('click', importSettings);
 
+    document.getElementById('btn-import-choose-file')?.addEventListener('click', openFileImportPicker);
+
+    const dropzone = document.getElementById('import-dropzone');
+    if (dropzone) {
+        dropzone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropzone.classList.add('drag-over');
+        });
+        dropzone.addEventListener('dragleave', () => {
+            dropzone.classList.remove('drag-over');
+        });
+        dropzone.addEventListener('drop', async (e) => {
+            e.preventDefault();
+            dropzone.classList.remove('drag-over');
+            const file = e.dataTransfer?.files?.[0];
+            if (!file) return;
+            try {
+                const text = await file.text();
+                await applyImportedJson(text);
+            } catch (err) {
+                console.error('Import drop error:', err);
+                showToast('Invalid settings file');
+            }
+        });
+    }
+
+    document.getElementById('btn-import-apply')?.addEventListener('click', async () => {
+        const text = document.getElementById('import-json-text')?.value?.trim();
+        if (!text) {
+            showToast('Paste exported JSON first');
+            return;
+        }
+        try {
+            await applyImportedJson(text);
+        } catch (err) {
+            console.error('Import error:', err);
+            showToast('Invalid settings JSON');
+        }
+    });
+
     browser.storage.onChanged.addListener((changes, area) => {
         if (area === 'local') {
             // Avoid interrupting an active slider or text input interaction in popup
             const active = document.activeElement;
-            if (active && (active.tagName === 'INPUT' || active.tagName === 'SELECT')) {
+            if (active && (active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA')) {
                 return;
             }
             loadState().then(() => {
@@ -1058,6 +1290,11 @@ async function init() {
     updateAllUI();
     attachEventListeners();
     checkRestrictedPage();
+
+    if (window.location.search.includes('import=1')) {
+        document.body.classList.add('import-tab-mode');
+        document.getElementById('import-tab-view')?.classList.remove('hidden');
+    }
 
     setTimeout(() => {
         document.body.classList.remove('preload');

@@ -70,10 +70,6 @@ function isPerformanceDefaultHost(hostname) {
     return PERFORMANCE_DEFAULT_HOSTS.some(host => h === host || h.endsWith('.' + host));
 }
 
-function isYouTubeHost(hostname) {
-    return isPerformanceDefaultHost(hostname);
-}
-
 function validatePreset(preset, fallbackKey) {
     const factory = PRESET_DEFAULTS[fallbackKey] || PRESET_DEFAULTS.balanced;
     const cleaned = { ...factory };
@@ -86,6 +82,7 @@ function validatePreset(preset, fallbackKey) {
             : (factory[key] !== undefined ? factory[key] : (range?.def ?? 0));
     }
 
+    // Cleanly migrate legacy default sharpness (8) to 0 for balanced preset to ensure stutter-free 60fps playback
     if (fallbackKey === 'balanced' && preset?.sharpness === 8) {
         cleaned.sharpness = 0;
     }
@@ -101,8 +98,30 @@ function validatePreset(preset, fallbackKey) {
     return cleaned;
 }
 
-function validateAllPresets(presets, presetVersion = '3.6.3') {
-    const isUpgraded = presetVersion === '3.6.0' || presetVersion === '3.6.1' || presetVersion === '3.6.2' || presetVersion === '3.6.3';
+const PRESET_VERSION = (() => {
+    try {
+        const runtime = (typeof browser !== 'undefined' && browser.runtime) || (typeof chrome !== 'undefined' && chrome.runtime);
+        if (runtime && typeof runtime.getManifest === 'function') {
+            const ver = runtime.getManifest()?.version;
+            if (typeof ver === 'string' && ver.trim()) return ver.trim();
+        }
+    } catch {
+        // Fallback when running outside an extension runtime (e.g. standalone UI tests)
+    }
+    return '3.6.0';
+})();
+
+function isModernPresetVersion(version) {
+    if (typeof version !== 'string') return false;
+    const match = version.trim().match(/^(\d+)\.(\d+)/);
+    if (!match) return false;
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    return major > 3 || (major === 3 && minor >= 6);
+}
+
+function validateAllPresets(presets, presetVersion = PRESET_VERSION) {
+    const isUpgraded = isModernPresetVersion(presetVersion);
     const result = {};
     for (const key of Object.keys(PRESET_DEFAULTS)) {
         if (!isUpgraded) {
@@ -123,6 +142,22 @@ function validateAllPresets(presets, presetVersion = '3.6.3') {
     return result;
 }
 
+/**
+ * Upgrade presets from pre-3.6 schemas once while leaving modern schemas untouched.
+ */
+function migratePresetVersion(data) {
+    if (isModernPresetVersion(data?.presetVersion)) return null;
+    const upgradedPresets = validateAllPresets(data?.presets, data?.presetVersion);
+    if (data && typeof data === 'object') {
+        data.presetVersion = PRESET_VERSION;
+        data.presets = upgradedPresets;
+    }
+    return {
+        presetVersion: PRESET_VERSION,
+        presets: upgradedPresets
+    };
+}
+
 const STORAGE_KEYS = [
     'enabled',
     'activePreset',
@@ -137,5 +172,63 @@ const STORAGE_KEYS = [
     'audioCompressor',
     'themeColor',
     'enableHud',
-    'hudPosition'
+    'globalPaused',
+    'hudDefaultOffMigrated',
+    'hudDefaultOffMigratedV2',
+    'hudPosition',
+    'popupSize'
 ];
+
+const GLOBAL_ONLY_KEYS = [
+    'enableHud',
+    'globalPaused',
+    'hudDefaultOffMigrated',
+    'hudDefaultOffMigratedV2',
+    'popupSize',
+    'presetNames',
+    'themeColor'
+];
+
+/**
+ * Keep the HUD off by default. This runs once for fresh installs and also once
+ * for profiles upgraded from versions that could leave the HUD enabled.
+ * After that, the user's HUD toggle is preserved.
+ */
+function migrateDefaultHudOff(data) {
+    if (!data) return null;
+    if (data.hudDefaultOffMigrated === true && data.hudDefaultOffMigratedV2 === true) return null;
+
+    data.enableHud = false;
+    data.hudDefaultOffMigrated = true;
+    data.hudDefaultOffMigratedV2 = true;
+
+    const updates = {
+        enableHud: false,
+        hudDefaultOffMigrated: true,
+        hudDefaultOffMigratedV2: true
+    };
+
+    if (data.siteSettings && typeof data.siteSettings === 'object') {
+        for (const host of Object.keys(data.siteSettings)) {
+            if (data.siteSettings[host] && typeof data.siteSettings[host] === 'object') {
+                delete data.siteSettings[host].enableHud;
+            }
+        }
+        updates.siteSettings = data.siteSettings;
+    }
+
+    return updates;
+}
+
+function scheduleIdleTask(fn, timeout = 400) {
+    if (typeof scheduler !== 'undefined' && typeof scheduler.postTask === 'function') {
+        scheduler.postTask(fn, { priority: 'background' }).catch(() => {});
+        return;
+    }
+    if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(() => fn(), { timeout });
+        return;
+    }
+    setTimeout(fn, 0);
+}
+

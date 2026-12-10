@@ -57,7 +57,7 @@ function ensureSVGContainer() {
                 <!-- High-Performance Zero-Copy Linear SVG Pipeline (100% Native WebRender GPU Shaders) -->
                 <filter id="video-enhancer-filter" color-interpolation-filters="sRGB" x="0%" y="0%" width="100%" height="100%">
                     <!-- 1. Single-Pass Unified Tone Curve: Combines HDR Shadow Boost & Filmic Highlight Rolloff into a single 1D GPU lookup -->
-                    <feComponentTransfer id="ve-tone-transfer" in="SourceGraphic" result="toneOut">
+                    <feComponentTransfer id="ve-tone-transfer" in="SourceGraphic" result="toneOut" x="0%" y="0%" width="100%" height="100%">
                         <feFuncR id="ve-tone-r" type="identity"/>
                         <feFuncG id="ve-tone-g" type="identity"/>
                         <feFuncB id="ve-tone-b" type="identity"/>
@@ -65,7 +65,7 @@ function ensureSVGContainer() {
                     </feComponentTransfer>
 
                     <!-- 2. Perceptual Vibrance Matrix: GPU 5x4 matrix multiply boosting nature/chroma while protecting skin tones -->
-                    <feColorMatrix id="ve-vibrance-matrix" in="toneOut" result="vibranceOut" type="matrix"
+                    <feColorMatrix id="ve-vibrance-matrix" in="toneOut" result="vibranceOut" type="matrix" x="0%" y="0%" width="100%" height="100%"
                         values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
                 </filter>
             </svg>
@@ -221,19 +221,18 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
             let compEl = document.getElementById("ve-sharpness-comp");
 
             if (normSharpness <= 0) {
-                // Completely detach spatial nodes from DOM so WebRender/Skia evaluates only pure 1:1 pixel shaders
                 if (blurEl) blurEl.remove();
                 if (compEl) compEl.remove();
                 _svgElements.sharpBlur = null;
                 _svgElements.sharpComp = null;
             } else {
-                // Attach streamlined 2-node GPU unsharp mask directly to vibranceOut
                 if (!blurEl) {
                     blurEl = document.createElementNS("http://www.w3.org/2000/svg", "feGaussianBlur");
                     blurEl.id = "ve-sharpness-blur";
                     blurEl.setAttribute("in", "vibranceOut");
                     blurEl.setAttribute("result", "sharpnessBlur");
                     blurEl.setAttribute("stdDeviation", "0.7");
+                    blurEl.setAttribute("edgeMode", "duplicate");
                     targetFilter.appendChild(blurEl);
                     _svgElements.sharpBlur = blurEl;
                 }
@@ -245,6 +244,10 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
                     compEl.setAttribute("operator", "arithmetic");
                     compEl.setAttribute("k1", "0");
                     compEl.setAttribute("k4", "0");
+                    compEl.setAttribute("x", "0%");
+                    compEl.setAttribute("y", "0%");
+                    compEl.setAttribute("width", "100%");
+                    compEl.setAttribute("height", "100%");
                     targetFilter.appendChild(compEl);
                     _svgElements.sharpComp = compEl;
                 }
@@ -386,6 +389,22 @@ function isSearchEnginePage() {
     }
 }
 
+function hasVideoInCurrentFrame() {
+    if (isSearchEnginePage()) return false;
+    const videos = document.querySelectorAll('video');
+    for (let i = 0; i < videos.length; i++) {
+        const v = videos[i];
+        const rect = v.getBoundingClientRect();
+        if (rect.width >= 160 && rect.height >= 90) {
+            const style = window.getComputedStyle(v);
+            if (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 function hasPlayingVideoInCurrentFrame() {
     if (isSearchEnginePage()) return false;
     const videos = document.querySelectorAll('video');
@@ -404,17 +423,96 @@ function hasPlayingVideoInCurrentFrame() {
     return false;
 }
 
+let _iframeHasVideo = false;
+let _iframeHudDesired = false;
+let _iframeMouseBridgeBound = false;
+let _iframeInteractBridgeBound = false;
+
+function postToTopFrames(msg, allowRuntimeFallback = true) {
+    let posted = false;
+    try {
+        window.top.postMessage(msg, '*');
+        posted = true;
+    } catch (_) {}
+    if (window.parent !== window.top) {
+        try {
+            window.parent.postMessage(msg, '*');
+            posted = true;
+        } catch (_) {}
+    }
+    if ((!posted || allowRuntimeFallback) && typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
+        try {
+            browser.runtime.sendMessage(msg).catch(() => {});
+        } catch (_) {}
+    }
+}
+
+function syncIframeHudBridge(enableHud = _iframeHudDesired) {
+    if (window.top === window.self || isSearchEnginePage()) return;
+    _iframeHudDesired = Boolean(enableHud);
+
+    if ((_iframeHudDesired || _iframeHasVideo) && !_iframeInteractBridgeBound) {
+        _iframeInteractBridgeBound = true;
+
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) {
+                if (_iframeHudDesired) {
+                    postToTopFrames({ type: 'VE_ESCAPE_PRESSED' }, true);
+                }
+                return;
+            }
+            if (e.altKey && e.shiftKey && (e.key === 'H' || e.key === 'h')) {
+                if (!_iframeHudDesired) return;
+                e.preventDefault();
+                e.stopPropagation();
+                postToTopFrames({ type: 'VE_TOGGLE_HUD' }, true);
+                return;
+            }
+            if (!e.altKey && !e.ctrlKey && !e.metaKey) {
+                let direction = 0;
+                if (e.key === '[' || e.key === '{') direction = -1;
+                else if (e.key === ']' || e.key === '}') direction = 1;
+                if (direction !== 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    postToTopFrames({ type: 'VE_CYCLE_PRESET', direction }, true);
+                }
+            }
+        }, true);
+
+        window.addEventListener('pointerdown', (e) => {
+            if (_iframeHudDesired && e.button === 0) {
+                postToTopFrames({ type: 'VE_CLICK_OUTSIDE' }, true);
+            }
+        }, true);
+    }
+
+    if (_iframeHudDesired && _iframeHasVideo && !_iframeMouseBridgeBound) {
+        _iframeMouseBridgeBound = true;
+        let lastMouseNotify = 0;
+        const notifyTopMouse = () => {
+            if (!_iframeHudDesired) return;
+            const now = Date.now();
+            if (now - lastMouseNotify > 60) {
+                lastMouseNotify = now;
+                // Prefer direct postMessage across frames so mouse movement never wakes the background worker
+                postToTopFrames({ type: 'VE_MOUSE_ACTIVITY' }, false);
+            }
+        };
+        ['pointermove', 'mousemove', 'pointerenter', 'pointerover', 'pointerdown', 'touchstart', 'wheel'].forEach(evt => {
+            window.addEventListener(evt, notifyTopMouse, { capture: true, passive: true });
+        });
+    }
+}
+
 function announceIframeActive() {
     if (window.top === window.self) return;
     if (isSearchEnginePage()) return;
-    const hasVid = hasPlayingVideoInCurrentFrame();
+    const hasVid = hasVideoInCurrentFrame() || hasPlayingVideoInCurrentFrame();
     if (!hasVid) return;
-    try {
-        window.parent.postMessage({
-            type: 'VE_IFRAME_ACTIVE',
-            hasVideo: true
-        }, '*');
-    } catch (_) {}
+    _iframeHasVideo = true;
+    syncIframeHudBridge();
+    postToTopFrames({ type: 'VE_IFRAME_ACTIVE', hasVideo: true }, false);
 }
 
 if (window.top !== window.self && !isSearchEnginePage()) {
@@ -422,121 +520,20 @@ if (window.top !== window.self && !isSearchEnginePage()) {
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', announceIframeActive, { once: true });
     }
-
-    // Forward mouse activity to top window so top HUD wakes up ONLY if this iframe has an active video
-    let lastMouseNotify = 0;
-    const notifyTopMouse = () => {
-        if (!hasPlayingVideoInCurrentFrame()) return;
-        const now = Date.now();
-        if (now - lastMouseNotify > 80) {
-            lastMouseNotify = now;
-            if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                try {
-                    browser.runtime.sendMessage({ type: 'VE_MOUSE_ACTIVITY' }).catch(() => {});
-                } catch (_) {}
-            }
-            try {
-                window.top.postMessage({ type: 'VE_MOUSE_ACTIVITY' }, '*');
-            } catch (_) {}
-            try {
-                window.parent.postMessage({ type: 'VE_MOUSE_ACTIVITY' }, '*');
-            } catch (_) {}
-        }
-    };
-
-    ['mousemove', 'pointermove', 'mouseenter', 'pointerenter', 'mouseover', 'pointerover', 'mousedown', 'pointerdown', 'touchstart', 'wheel'].forEach(evt => {
-        window.addEventListener(evt, notifyTopMouse, { capture: true, passive: true });
-        document.addEventListener(evt, notifyTopMouse, { capture: true, passive: true });
+    ['play', 'playing', 'loadeddata', 'canplay'].forEach(evt => {
+        document.addEventListener(evt, announceIframeActive, { capture: true, passive: true });
     });
-
-    // Forward shortcuts from child iframes to top window ONLY if this iframe has an active video
-    const notifyIframeKey = (e) => {
-        if (!hasPlayingVideoInCurrentFrame()) return;
-        if (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27) {
-            if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                try {
-                    browser.runtime.sendMessage({ type: 'VE_ESCAPE_PRESSED' }).catch(() => {});
-                } catch (_) {}
-            }
-            try {
-                window.top.postMessage({ type: 'VE_ESCAPE_PRESSED' }, '*');
-            } catch (_) {}
-            try {
-                window.parent.postMessage({ type: 'VE_ESCAPE_PRESSED' }, '*');
-            } catch (_) {}
-            return;
-        }
-
-        // Alt+Shift+H: Forward toggle HUD
-        if (e.altKey && e.shiftKey && (e.key === 'H' || e.key === 'h')) {
-            e.preventDefault();
-            e.stopPropagation();
-            if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                try {
-                    browser.runtime.sendMessage({ type: 'VE_TOGGLE_HUD' }).catch(() => {});
-                } catch (_) {}
-            }
-            try {
-                window.top.postMessage({ type: 'VE_TOGGLE_HUD' }, '*');
-            } catch (_) {}
-            try {
-                window.parent.postMessage({ type: 'VE_TOGGLE_HUD' }, '*');
-            } catch (_) {}
-            return;
-        }
-
-        // [ and ]: Forward cycle presets
-        if (!e.altKey && !e.ctrlKey && !e.metaKey) {
-            let direction = 0;
-            if (e.key === '[' || e.key === '{') direction = -1;
-            else if (e.key === ']' || e.key === '}') direction = 1;
-
-            if (direction !== 0) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                    try {
-                        browser.runtime.sendMessage({ type: 'VE_CYCLE_PRESET', direction }).catch(() => {});
-                    } catch (_) {}
-                }
-                try {
-                    window.top.postMessage({ type: 'VE_CYCLE_PRESET', direction }, '*');
-                } catch (_) {}
-                try {
-                    window.parent.postMessage({ type: 'VE_CYCLE_PRESET', direction }, '*');
-                } catch (_) {}
-            }
-        }
-    };
-    window.addEventListener('keydown', notifyIframeKey, true);
-    document.addEventListener('keydown', notifyIframeKey, true);
-
-    // Forward pointerdown/mousedown to top window so tweak panel closes on click outside
-    const notifyOutsideClick = (e) => {
-        if (e.button === 0) {
-            if (typeof browser !== 'undefined' && browser.runtime?.sendMessage) {
-                try {
-                    browser.runtime.sendMessage({ type: 'VE_CLICK_OUTSIDE' }).catch(() => {});
-                } catch (_) {}
-            }
-            try {
-                window.top.postMessage({ type: 'VE_CLICK_OUTSIDE' }, '*');
-            } catch (_) {}
-            try {
-                window.parent.postMessage({ type: 'VE_CLICK_OUTSIDE' }, '*');
-            } catch (_) {}
-        }
-    };
-    window.addEventListener('pointerdown', notifyOutsideClick, true);
-    window.addEventListener('mousedown', notifyOutsideClick, true);
-    document.addEventListener('pointerdown', notifyOutsideClick, true);
-    document.addEventListener('mousedown', notifyOutsideClick, true);
 }
 
 window.addEventListener('message', (event) => {
     if (event.data?.type === 'VE_MOUSE_ACTIVITY') {
-        if (hudController && typeof hudController.onIframeMouseActivity === 'function') {
-            hudController.onIframeMouseActivity();
+        if (window.top !== window.self) {
+            try { window.top.postMessage({ type: 'VE_MOUSE_ACTIVITY' }, '*'); } catch (_) {}
+            try { window.parent.postMessage({ type: 'VE_MOUSE_ACTIVITY' }, '*'); } catch (_) {}
+        }
+        if (hudController) {
+            hudController._hasIframeMouseActivity = true;
+            hudController.handleMouseMove();
         }
         return;
     }
@@ -573,8 +570,26 @@ window.addEventListener('message', (event) => {
     }
 });
 
+if (window.top === window.self) {
+    const notifyIframesFullscreen = () => {
+        const isFS = Boolean(document.fullscreenElement);
+        const iframes = document.querySelectorAll('iframe');
+        for (let i = 0; i < iframes.length; i++) {
+            try {
+                iframes[i].contentWindow?.postMessage({
+                    type: 'VE_PARENT_FULLSCREEN_CHANGE',
+                    isFullscreen: isFS
+                }, '*');
+            } catch (_) {}
+        }
+    };
+    document.addEventListener('fullscreenchange', notifyIframesFullscreen, { passive: true });
+    document.addEventListener('webkitfullscreenchange', notifyIframesFullscreen, { passive: true });
+}
+
 function findVideoPlayerIframe() {
     if (isSearchEnginePage()) return null;
+    if (!document.querySelector('iframe')) return null;
 
     const selectors = [
         'iframe[src*="youtube.com/embed"]', 'iframe[src*="youtube-nocookie.com/embed"]',
@@ -584,48 +599,91 @@ function findVideoPlayerIframe() {
         'iframe[src*="flixcloud"]', 'iframe[src*="megacloud"]', 'iframe[src*="rapid-cloud"]',
         'iframe[src*="streamtape"]', 'iframe[src*="vidsrc"]', 'iframe[src*="vidcloud"]',
         'iframe[src*="mp4upload"]', 'iframe[src*="streamwish"]', 'iframe[src*="filemoon"]',
+        'iframe[src*="embed"]', 'iframe[src*="player"]', 'iframe[src*="anime"]',
+        'iframe[src*="stream"]', 'iframe[src*="video"]', 'iframe[src*="/e/"]', 'iframe[src*="/v/"]',
+        'iframe[allowfullscreen]', 'iframe[allow*="fullscreen"]',
         'iframe#video-player', 'iframe.video-player', 'iframe[id*="video-player"]', 'iframe[class*="video-player"]',
+        'iframe[id*="player"]', 'iframe[class*="player"]',
         '#video-player iframe', '.video-player iframe',
-        '#watch-player iframe', '#player-wrapper iframe'
+        '#watch-player iframe', '#player-wrapper iframe',
+        '#player iframe', '.player iframe', '.video-wrapper iframe', '#video-wrapper iframe',
+        '[class*="player"] iframe', '[id*="player"] iframe'
     ];
-    const iframes = document.querySelectorAll(selectors.join(', '));
-    for (let i = 0; i < iframes.length; i++) {
-        const frame = iframes[i];
-        const idAndClass = `${frame.id} ${frame.className}`.toLowerCase();
-        const src = (frame.src || '').toLowerCase();
-        if (
+
+    const isNonPlayerFrame = (frame) => {
+        if (!frame || frame.nodeName !== 'IFRAME') return true;
+        const id = (frame.id || '').toLowerCase();
+        const className = (typeof frame.className === 'string' ? frame.className : '').toLowerCase();
+        const src = (frame.src || frame.getAttribute('src') || '').toLowerCase();
+        const idAndClass = `${id} ${className}`;
+        return (
             idAndClass.includes('ad-') ||
             idAndClass.includes('ads-') ||
             idAndClass.includes('banner') ||
+            idAndClass.includes('disqus') ||
+            idAndClass.includes('chat') ||
             src.includes('doubleclick') ||
             src.includes('googleads') ||
+            src.includes('googletagmanager') ||
             src.includes('recaptcha') ||
-            src.includes('analytics')
-        ) {
-            continue;
-        }
+            src.includes('analytics') ||
+            src.includes('disqus') ||
+            src.includes('facebook.com') ||
+            src.includes('twitter.com')
+        );
+    };
+
+    const isFrameVisibleAndSized = (frame) => {
         const rect = frame.getBoundingClientRect();
-        if (rect.width >= 240 && rect.height >= 140) {
-            const style = window.getComputedStyle(frame);
-            if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
+        if (rect.width < 240 || rect.height < 140) return false;
+        const style = window.getComputedStyle(frame);
+        return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+    };
+
+    // 1. Try high-priority selectors
+    try {
+        const matched = document.querySelectorAll(selectors.join(', '));
+        for (let i = 0; i < matched.length; i++) {
+            const frame = matched[i];
+            if (!isNonPlayerFrame(frame) && isFrameVisibleAndSized(frame)) {
                 return frame;
             }
         }
+    } catch (_) {}
+
+    // 2. Fallback: inspect all iframes, pick largest visible non-ad iframe
+    const allIframes = document.querySelectorAll('iframe');
+    let bestFrame = null;
+    let maxArea = 0;
+    for (let i = 0; i < allIframes.length; i++) {
+        const frame = allIframes[i];
+        if (isNonPlayerFrame(frame) || !isFrameVisibleAndSized(frame)) continue;
+        const rect = frame.getBoundingClientRect();
+        const area = rect.width * rect.height;
+        if (area > maxArea) {
+            maxArea = area;
+            bestFrame = frame;
+        }
     }
-    return null;
+    return bestFrame;
 }
 
-function updateVideoStyle(filterValue, forceRepaint = false) {
-    if (filterValue === _cachedVideoFilter && !forceRepaint) {
-        if (!_iframeHasContentScript) {
-            const playerIframe = findVideoPlayerIframe();
-            if (playerIframe && playerIframe.style.getPropertyValue('filter') !== filterValue) {
-                if (filterValue === 'none') {
-                    playerIframe.style.removeProperty('filter');
-                } else {
-                    playerIframe.style.setProperty('filter', filterValue, 'important');
-                }
+function updateVideoStyle(filterValue, forceRepaint = false, iframeFilterValue = filterValue) {
+    const applyIframeFilter = (cssFilter) => {
+        const playerIframe = findVideoPlayerIframe();
+        if (!playerIframe) return;
+        if (cssFilter === 'none') {
+            if (playerIframe.style.getPropertyValue('filter')) {
+                playerIframe.style.removeProperty('filter');
             }
+        } else if (playerIframe.style.getPropertyValue('filter') !== cssFilter) {
+            playerIframe.style.setProperty('filter', cssFilter, 'important');
+        }
+    };
+
+    if (filterValue === _cachedVideoFilter && !forceRepaint) {
+        if (!_iframeHasContentScript && !document.querySelector('video, .html5-main-video')) {
+            applyIframeFilter(iframeFilterValue);
         }
         return;
     }
@@ -636,22 +694,21 @@ function updateVideoStyle(filterValue, forceRepaint = false) {
     // 1. Instant CSS variable on :root - zero CSS reparsing, immediate GPU compositor uniform update
     document.documentElement.style.setProperty('--ve-video-filter', filterValue);
 
-    // 2. Direct inline style fallback for absolute top priority specificity across video elements
+    // 2. Direct inline style fallback pointing at the CSS variable so slider drags only update :root
     const videos = document.querySelectorAll('video, .html5-main-video');
     for (let i = 0; i < videos.length; i++) {
-        videos[i].style.setProperty('filter', filterValue, 'important');
+        if (filterValue === 'none') {
+            if (videos[i].style.getPropertyValue('filter')) {
+                videos[i].style.removeProperty('filter');
+            }
+        } else if (videos[i].style.getPropertyValue('filter') !== 'var(--ve-video-filter)') {
+            videos[i].style.setProperty('filter', 'var(--ve-video-filter)', 'important');
+        }
     }
 
     // 3. Fallback for video player iframe when no local video element exists and iframe content script is inactive
     if (!videos.length && !_iframeHasContentScript) {
-        const playerIframe = findVideoPlayerIframe();
-        if (playerIframe) {
-            if (filterValue === 'none') {
-                playerIframe.style.removeProperty('filter');
-            } else {
-                playerIframe.style.setProperty('filter', filterValue, 'important');
-            }
-        }
+        applyIframeFilter(iframeFilterValue);
     }
 }
 
@@ -853,10 +910,14 @@ function applyFilters(data) {
         const performanceMode = data.performanceMode ?? false;
         const enableImages = data.enableImages ?? false;
 
-        const svgResult = updateSVGFiltersInPlace(sharpness, warmth, warmthMode, shadowBoost, highlights, tint, vibrance, performanceMode);
+        const hasSvgTarget = Boolean(document.querySelector('video, .html5-main-video')) || Boolean(enableImages);
+        const svgResult = (hasSvgTarget || (performanceMode && document.getElementById(SVG_CONTAINER_ID)))
+            ? updateSVGFiltersInPlace(sharpness, warmth, warmthMode, shadowBoost, highlights, tint, vibrance, performanceMode)
+            : { changed: false };
         const filterValue = buildFilterString(validated, performanceMode);
+        const iframeFilterValue = performanceMode ? filterValue : buildFilterString(validated, true);
 
-        updateVideoStyle(filterValue, Boolean(svgResult?.changed));
+        updateVideoStyle(filterValue, Boolean(svgResult?.changed), iframeFilterValue);
         updateImageStyle(enableImages, validated, performanceMode, Boolean(svgResult?.changed));
         updateVideoAspect(data.aspectRatio);
         applyAudioEnhancements(data.audioBoost, data.audioCompressor);
@@ -864,6 +925,8 @@ function applyFilters(data) {
         console.error('Video Enhancer Apply Error:', error);
     }
 }
+
+let _removingFiltersInternally = false;
 
 function removeFilters() {
 
@@ -876,8 +939,10 @@ function removeFilters() {
     _cachedImageFilter = null;
     _lastEnableImages = null;
 
+    _removingFiltersInternally = true;
     document.getElementById(SVG_CONTAINER_ID)?.remove();
     _svgElements = null;
+    Promise.resolve().then(() => { _removingFiltersInternally = false; });
 
     document.documentElement.style.removeProperty('--ve-video-filter');
     document.documentElement.style.removeProperty('--ve-image-filter');
@@ -967,12 +1032,16 @@ function resolveSettings(data, hostname) {
         resolved.activePreset = 'image';
     }
     resolved.presets = validateAllPresets(resolved.presets, data?.presetVersion);
+    resolved.enableHud = data?.hudDefaultOffMigrated === true ? Boolean(data?.enableHud) : false;
+    resolved.presetNames = data?.presetNames ? deepClone(data.presetNames) : { ...DEFAULT_PRESET_NAMES };
+    resolved.globalPaused = Boolean(data?.globalPaused);
+    if (resolved.globalPaused) {
+        resolved.enabled = false;
+    }
     return resolved;
 }
 
-// ==========================================
-// FULLSCREEN OSD & QUICK-TWEAK HUD CONTROLLER
-// ==========================================
+// Fullscreen OSD and Quick-Tweak HUD Controller
 
 function getLuminanceContrast(hex) {
     if (!hex) return '#000000';
@@ -986,30 +1055,144 @@ function getLuminanceContrast(hex) {
 
 class VideoEnhancerHUD {
     constructor() {
-        this.host = document.createElement('div');
-        this.host.id = 'video-enhancer-hud-host';
-        this.shadow = this.host.attachShadow({ mode: 'open' });
+        this._domBuilt = false;
+        this.host = null;
+        this.shadow = null;
 
         this.rawStoredData = null;
         this.hostname = null;
         this.currentSettings = {
             enabled: true,
             activePreset: 'balanced',
-            presets: deepClone(PRESET_DEFAULTS)
+            presets: deepClone(PRESET_DEFAULTS),
+            enableHud: false
         };
         this.isOpen = false;
+        this.isMounted = false;
         this.osdTimer = null;
         this.mouseIdleTimer = null;
         this.isMiniHovered = false;
-        this.handleMouseMove = null;
         this._lastIframeMouseTime = 0;
 
         this.debouncedSaveWorkingSettings = debounce(() => this.saveWorkingSettings(), 250);
         this.savedPosition = null;
         this.isDragging = false;
+        this.themeColor = '#ff9800';
+
+        // Keep handleMouseMove available on the lightweight instance for VE_MOUSE_ACTIVITY messages
+        this.handleMouseMove = (e) => {
+            if (this.isDragging) return;
+            if (!this.isHudAllowed() && !this.isOpen) return;
+
+            if (!this.hasEligibleContent()) {
+                if (this.isMounted) {
+                    this.unmount();
+                }
+                return;
+            }
+
+            const bounds = this.getContainerBounds();
+            if (!this.isPlayerInView(bounds)) {
+                return;
+            }
+
+            // When e is undefined (forwarded from child iframe) or in fullscreen, cursor is inside player
+            if (e && typeof e.clientX === 'number' && bounds.isPlayer && !this.isFullscreen()) {
+                const buffer = 15;
+                const isOverPlayer = (
+                    e.clientX >= (bounds.left - buffer) &&
+                    e.clientX <= (bounds.right + buffer) &&
+                    e.clientY >= (bounds.top - buffer) &&
+                    e.clientY <= (bounds.bottom + buffer)
+                );
+                let isOverMini = Boolean(this.isMiniHovered);
+                if (!isOverMini && this.miniHud) {
+                    const mRect = this.miniHud.getBoundingClientRect();
+                    if (e.clientX >= (mRect.left - 5) && e.clientX <= (mRect.right + 5) &&
+                        e.clientY >= (mRect.top - 5) && e.clientY <= (mRect.bottom + 5)) {
+                        isOverMini = true;
+                    }
+                }
+                if (!isOverPlayer && !isOverMini) {
+                    return;
+                }
+            }
+
+            if (!this.isMounted) {
+                this.mount();
+            }
+
+            this.applySavedPosition();
+            this.bindPlayerHoverListeners();
+
+            if (this.miniHud) {
+                this.miniHud.style.display = '';
+                this.miniHud.classList.remove('hidden');
+                this.miniHud.classList.add('visible');
+            }
+            clearTimeout(this.mouseIdleTimer);
+            this.mouseIdleTimer = setTimeout(() => {
+                if (!this.isOpen && !this.isMiniHovered) {
+                    this.miniHud?.classList.remove('visible');
+                }
+            }, HUD_IDLE_TIMEOUT);
+        };
+
+        this.bindShortcutListener();
+    }
+
+    bindShortcutListener() {
+        window.addEventListener('keydown', (e) => {
+            if (this.isOpen && (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27)) {
+                e.preventDefault();
+                e.stopPropagation();
+                this.closeTweakPanel();
+                return;
+            }
+
+            const realTarget = e.composedPath ? e.composedPath()[0] : e.target;
+            const tag = realTarget?.tagName?.toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || tag === 'select' || realTarget?.isContentEditable) return;
+
+            if (e.altKey && e.shiftKey && (e.key === 'H' || e.key === 'h')) {
+                if (!this.isHudEnabled()) return;
+                e.preventDefault();
+                e.stopPropagation();
+                this.toggleTweakPanel();
+                return;
+            }
+
+            if ((this.isFullscreen() || this.isOpen) && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                if (e.key === '[' || e.key === '{') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.cyclePreset(-1);
+                } else if (e.key === ']' || e.key === '}') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.cyclePreset(1);
+                }
+            }
+        }, true);
+    }
+
+    ensureBuilt() {
+        if (this._domBuilt) return;
+        this._domBuilt = true;
+        this.host = document.createElement('div');
+        this.host.id = 'video-enhancer-hud-host';
+        this.shadow = this.host.attachShadow({ mode: 'open' });
 
         this.buildDOM();
+        this.applyTheme(this.themeColor);
         this.bindEvents();
+        this.renderPresetButtons();
+        this.updateScopeUI();
+        this.updateStatusIndicators();
+        this.updateSlidersUI();
+        if (this.enabledToggle) {
+            this.enabledToggle.checked = this.currentSettings?.enabled ?? true;
+        }
     }
 
     buildDOM() {
@@ -1017,22 +1200,53 @@ class VideoEnhancerHUD {
         style.textContent = `
             :host {
                 all: initial;
+                --bg-color: #0c0c0f;
+                --card-bg: #131318;
+                --surface-color: #16161d;
+                --surface-hover: #1f1f29;
+                --accent-color: #ff9800;
+                --accent-text: #000000;
+                --border-color: #24242e;
+                --border-hover: #3c3c4e;
+                --border-control: #78788e;
+                --text-color: #f0f0f5;
+                --subtle-text: #9292a4;
+                --warning-color: #ff9800;
+                --danger-color: #ff4757;
                 position: absolute;
                 top: 0;
                 left: 0;
                 width: 100%;
                 height: 100%;
                 pointer-events: none;
+                cursor: default;
                 z-index: 2147483647;
                 font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-                color: #f0f0f5;
+                font-size: 12px;
+                color: var(--text-color);
                 box-sizing: border-box;
                 overflow: hidden;
+                -webkit-font-smoothing: antialiased;
             }
             * {
                 box-sizing: border-box;
                 margin: 0;
                 padding: 0;
+            }
+            button:not(:disabled),
+            select:not(:disabled),
+            input[type="range"]:not(:disabled),
+            .ve-toggle {
+                cursor: pointer;
+            }
+            button:not(:disabled):active {
+                transform: scale(0.98);
+            }
+            button:disabled,
+            select:disabled,
+            input:disabled {
+                cursor: not-allowed;
+                opacity: 0.45;
             }
             .ic {
                 width: 13px;
@@ -1047,31 +1261,31 @@ class VideoEnhancerHUD {
                 flex-shrink: 0;
             }
             .unskew {
-                display: inline-block;
-                transform: skewX(12deg);
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
             }
             .ve-skew-btn {
                 appearance: none;
-                background: #16161b;
-                border: 1px solid #282834;
-                color: #f0f0f5;
-                transform: skewX(-12deg);
+                background: var(--surface-color);
+                border: 1px solid var(--border-color);
+                color: #c8c8d4;
+                border-radius: 999px;
                 cursor: pointer;
                 font-family: inherit;
-                font-weight: 700;
-                text-transform: uppercase;
+                font-weight: 500;
                 outline: none;
                 box-shadow: none !important;
-                transition: background 0.1s, border-color 0.1s;
+                transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
             }
-            .ve-skew-btn:hover {
-                background: #22222b;
-                border-color: var(--accent-color, #ff9800);
+            .ve-skew-btn:not(:disabled):hover {
+                background: var(--surface-hover);
+                border-color: var(--border-hover);
+                color: #ffffff;
             }
-            .ve-skew-btn.active {
-                background: var(--accent-color, #ff9800) !important;
-                border-color: var(--accent-color, #ff9800) !important;
-                color: var(--accent-text, #000000) !important;
+            .ve-skew-btn:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 2px;
             }
 
             /* OSD Pill */
@@ -1079,15 +1293,14 @@ class VideoEnhancerHUD {
                 position: absolute;
                 top: 28px;
                 left: 50%;
-                transform: translateX(-50%) skewX(-12deg) translateY(-12px);
-                background: #0c0c0f;
-                border: 1px solid var(--accent-color, #ff9800);
-                padding: 7px 16px;
-                color: #f0f0f5;
+                transform: translateX(-50%) translateY(-12px);
+                background: var(--bg-color);
+                border: 1px solid var(--accent-color);
+                border-radius: 999px;
+                padding: 6px 14px 6px 8px;
+                color: var(--text-color);
                 font-size: 11.5px;
-                font-weight: 800;
-                text-transform: uppercase;
-                letter-spacing: 0.8px;
+                font-weight: 600;
                 opacity: 0;
                 pointer-events: none;
                 transition: opacity 0.2s ease, transform 0.2s ease;
@@ -1096,45 +1309,48 @@ class VideoEnhancerHUD {
                 display: flex;
                 align-items: center;
                 gap: 8px;
+                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
             }
             .ve-osd-pill.visible {
                 opacity: 1;
-                transform: translateX(-50%) skewX(-12deg) translateY(0);
+                transform: translateX(-50%) translateY(0);
             }
             .ve-brand-tag {
-                background: var(--accent-color, #ff9800);
-                color: var(--accent-text, #000000);
+                background: var(--accent-color);
+                color: var(--accent-text);
                 font-size: 9px;
-                font-weight: 900;
-                padding: 1px 4px;
-                transform: skewX(-12deg);
+                font-weight: 800;
+                letter-spacing: 0.4px;
+                padding: 2px 8px;
+                border-radius: 999px;
                 display: inline-block;
-                margin-right: 6px;
             }
             .ve-brand-tag > span {
                 display: inline-block;
-                transform: skewX(12deg);
             }
 
             /* Mini HUD */
             .ve-mini-hud {
                 position: absolute;
                 top: 18px;
-                right: 18px;
+                left: 18px;
+                right: auto;
                 display: flex;
                 align-items: center;
-                gap: 6px;
-                background: #0c0c0f;
-                border: 1px solid #282834;
-                padding: 4px 6px 4px 10px;
-                transform: skewX(-12deg);
+                gap: 8px;
+                background: rgba(12, 12, 15, 0.94);
+                border: 1px solid var(--border-color);
+                border-radius: 999px;
+                padding: 4px 5px 4px 11px;
                 opacity: 0;
                 pointer-events: none;
-                transition: opacity 0.2s ease, transform 0.2s ease;
+                transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.15s ease;
                 z-index: 2147483646;
                 user-select: none;
                 touch-action: none;
                 cursor: grab;
+                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+                contain: layout style;
             }
             .ve-mini-hud.visible {
                 opacity: 0.98 !important;
@@ -1152,24 +1368,39 @@ class VideoEnhancerHUD {
                 visibility: hidden !important;
             }
             .ve-live-dot {
-                color: var(--accent-color, #ff9800);
-                font-size: 11px;
-                margin-right: 4px;
+                width: 6px;
+                height: 6px;
+                border-radius: 50%;
+                background: var(--accent-color);
+                display: inline-block;
+                flex-shrink: 0;
             }
-            .ve-mini-status {
-                font-size: 10.5px;
-                font-weight: 800;
-                letter-spacing: 0.5px;
-                color: #f0f0f5;
-                text-transform: uppercase;
+            .ve-mini-hud.is-off .ve-live-dot,
+            .ve-footer-status.is-off .ve-live-dot {
+                background: #646478;
             }
-            .ve-mini-btn {
-                padding: 4px 8px;
-                font-size: 9.5px;
-                letter-spacing: 0.5px;
+            .ve-mini-info {
                 display: inline-flex;
                 align-items: center;
-                gap: 4px;
+                gap: 6px;
+            }
+            .ve-mini-status {
+                font-size: 11px;
+                font-weight: 600;
+                color: var(--text-color);
+                white-space: nowrap;
+            }
+            .ve-mini-btn {
+                padding: 4px 10px;
+                font-size: 10.5px;
+                font-weight: 600;
+                color: var(--text-color);
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+            }
+            .ve-mini-btn:not(:disabled):hover {
+                border-color: var(--accent-color);
             }
 
             /* Outside Click Dismissal Backdrop */
@@ -1188,16 +1419,19 @@ class VideoEnhancerHUD {
                 display: block;
             }
 
-            /* Tweak Panel */
+            /* Tweak Panel (mirrors main popup shell) */
             .ve-tweak-panel {
                 position: absolute;
                 top: 18px;
                 left: 18px;
-                width: 310px;
+                width: 336px;
+                max-width: calc(100% - 24px);
                 max-height: calc(100% - 36px);
-                background: #0c0c0f;
-                border: 1px solid #282834;
-                padding: 12px 14px;
+                background: var(--bg-color);
+                border: 1px solid var(--border-color);
+                border-radius: 16px;
+                box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+                padding: 12px 14px 10px;
                 display: none;
                 flex-direction: column;
                 overflow-y: auto;
@@ -1205,7 +1439,8 @@ class VideoEnhancerHUD {
                 pointer-events: auto;
                 z-index: 2147483647;
                 scrollbar-width: thin;
-                scrollbar-color: #282834 transparent;
+                scrollbar-color: var(--border-color) transparent;
+                contain: layout style;
             }
             .ve-tweak-panel.open {
                 display: flex;
@@ -1214,9 +1449,9 @@ class VideoEnhancerHUD {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                margin-bottom: 10px;
-                padding-bottom: 8px;
-                border-bottom: 1px solid #282834;
+                margin-bottom: 9px;
+                padding-bottom: 9px;
+                border-bottom: 1px solid var(--border-color);
                 cursor: grab;
                 user-select: none;
                 touch-action: none;
@@ -1225,35 +1460,57 @@ class VideoEnhancerHUD {
                 cursor: grabbing;
             }
             .ve-brand {
-                font-size: 12px;
-                font-weight: 800;
-                letter-spacing: 0.8px;
+                font-size: 13.5px;
+                font-weight: 700;
+                letter-spacing: -0.1px;
                 display: flex;
                 align-items: center;
-                gap: 6px;
-                color: #f0f0f5;
+                gap: 7px;
+                color: #ffffff;
+            }
+            .ve-drag-grip {
+                width: 12px;
+                height: 12px;
+                color: var(--subtle-text);
+                opacity: 0.7;
+                flex-shrink: 0;
+            }
+            .ve-header-actions {
+                display: flex;
+                align-items: center;
+                gap: 8px;
             }
             .ve-close-btn {
+                width: 24px;
+                height: 24px;
+                border-radius: 50%;
                 background: transparent;
                 border: none;
-                color: #828292;
+                color: var(--subtle-text);
                 cursor: pointer;
-                padding: 2px;
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
+                transition: background 0.15s ease, color 0.15s ease;
             }
             .ve-close-btn:hover {
-                color: #f0f0f5;
+                background: rgba(255, 255, 255, 0.08);
+                color: #ffffff;
+            }
+            .ve-close-btn:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 1px;
+                color: #ffffff;
             }
 
-            /* Flat Toggle */
+            /* Pill Toggle Switch (matches popup .toggle) */
             .ve-toggle {
                 position: relative;
                 width: 36px;
-                height: 18px;
+                height: 20px;
                 cursor: pointer;
                 display: inline-block;
+                flex-shrink: 0;
             }
             .ve-toggle input {
                 opacity: 0;
@@ -1263,109 +1520,206 @@ class VideoEnhancerHUD {
             }
             .ve-toggle-track {
                 position: absolute;
-                top: 0;
-                left: 0;
-                right: 0;
-                bottom: 0;
-                background: #16161b;
-                border: 1px solid #282834;
-                transform: skewX(-12deg);
-                transition: background 0.15s, border-color 0.15s;
+                inset: 0;
+                background: #22222c;
+                border: 1px solid var(--border-control);
+                border-radius: 999px;
+                transition: background 0.15s ease, border-color 0.15s ease;
+            }
+            .ve-toggle input:focus-visible + .ve-toggle-track {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 2px;
             }
             .ve-toggle input:checked + .ve-toggle-track {
-                background: var(--accent-color, #ff9800);
-                border-color: var(--accent-color, #ff9800);
+                background: var(--accent-color);
+                border-color: var(--accent-color);
             }
             .ve-toggle-thumb {
                 position: absolute;
-                top: 2px;
-                left: 2px;
+                top: 3px;
+                left: 3px;
                 width: 14px;
-                height: 12px;
-                background: #828292;
-                transform: skewX(-12deg);
-                transition: transform 0.15s, background 0.15s;
+                height: 14px;
+                border-radius: 50%;
+                background: #b4b4c4;
+                transition: transform 0.15s ease, background 0.15s ease;
             }
             .ve-toggle input:checked ~ .ve-toggle-thumb {
-                transform: translateX(16px) skewX(-12deg);
-                background: #000000;
+                transform: translateX(16px);
+                background: var(--accent-text);
             }
 
-            /* Scope bar */
+            /* Scope Pill Bar */
             .ve-scope-bar {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
+                gap: 8px;
                 margin-bottom: 10px;
-                background: #16161b;
-                padding: 5px 8px;
-                border: 1px solid #282834;
+                background: var(--card-bg);
+                padding: 4px 5px 4px 10px;
+                border: 1px solid var(--border-color);
+                border-radius: 999px;
+                min-height: 30px;
+            }
+            .ve-scope-info {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                min-width: 0;
+                color: var(--text-color);
+            }
+            .ve-scope-ic {
+                width: 12px;
+                height: 12px;
+                flex-shrink: 0;
+                stroke: var(--subtle-text);
+                stroke-width: 2;
+                fill: none;
             }
             .ve-scope-tag {
-                font-size: 10px;
-                font-weight: 800;
-                letter-spacing: 0.5px;
-                color: var(--accent-color, #ff9800);
-                text-transform: uppercase;
-            }
-            .ve-reset-site-btn {
-                padding: 3px 6px;
-                font-size: 9px;
-                background: var(--warning-color, #ff9800);
-                color: #000;
-                border-color: var(--warning-color, #ff9800);
-                display: none;
-            }
-            .ve-reset-site-btn.visible {
-                display: block;
-            }
-
-            /* Preset grid */
-            .ve-section-title {
-                font-size: 9.5px;
-                font-weight: 800;
-                letter-spacing: 0.8px;
-                color: #828292;
-                margin-bottom: 6px;
-                text-transform: uppercase;
-            }
-            .ve-preset-grid {
-                display: grid;
-                grid-template-columns: repeat(3, 1fr);
-                gap: 4px;
-                margin-bottom: 12px;
-            }
-            .ve-preset-btn {
-                width: 100%;
-                padding: 6px 2px;
-                font-size: 9.5px;
-                letter-spacing: 0.5px;
-                text-align: center;
-                white-space: nowrap;
+                font-size: 11px;
+                font-weight: 600;
+                color: var(--text-color);
                 overflow: hidden;
                 text-overflow: ellipsis;
+                white-space: nowrap;
             }
-
-            /* Subtabs */
+            .ve-scope-bar.has-override .ve-scope-ic {
+                stroke: var(--warning-color);
+            }
+            /* Section Header & Quiet Action Pill */
             .ve-section-header {
                 display: flex;
                 justify-content: space-between;
                 align-items: center;
-                margin-bottom: 8px;
+                margin-bottom: 7px;
             }
-            .ve-adjust-subnav {
-                display: flex;
+            .ve-section-title {
+                font-size: 11.5px;
+                font-weight: 600;
+                color: #a6a6b8;
+                letter-spacing: 0.1px;
+            }
+            .ve-text-action-btn {
+                display: inline-flex;
+                align-items: center;
                 gap: 4px;
+                padding: 3px 9px;
+                font-size: 11px;
+                font-weight: 500;
+                border: none;
+                border-radius: 999px;
+                background: transparent;
+                color: var(--subtle-text);
+                font-family: inherit;
+                transition: background 0.15s ease, color 0.15s ease;
             }
-            .ve-subtab-btn {
-                padding: 3px 6px;
-                font-size: 9px;
-                letter-spacing: 0.5px;
+            .ve-text-action-btn:hover {
+                color: var(--danger-color);
+                background: rgba(255, 71, 87, 0.1);
+            }
+            .ve-text-action-btn:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 1px;
+            }
+            .ve-ic-mini {
+                width: 11px;
+                height: 11px;
+                stroke: currentColor;
+                stroke-width: 2.2;
+                fill: none;
+                stroke-linecap: round;
+                stroke-linejoin: round;
             }
 
-            /* Sliders */
-            .ve-control-row {
+            /* Preset Grid (matches popup pill presets) */
+            .ve-preset-grid {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                gap: 5px;
                 margin-bottom: 8px;
+            }
+            .ve-preset-btn {
+                width: 100%;
+                padding: 6px 8px;
+                font-size: 11.5px;
+                font-weight: 500;
+                background: #14141a;
+                border: 1px solid var(--border-color);
+                border-radius: 999px;
+                color: #c8c8d4;
+                text-align: center;
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                display: block;
+            }
+            .ve-preset-btn:not(:disabled):hover {
+                background: #1c1c24;
+                border-color: var(--border-hover);
+                color: #ffffff;
+            }
+            .ve-preset-btn.active {
+                background: color-mix(in srgb, var(--accent-color) 16%, #14141a) !important;
+                border: 1.5px solid var(--accent-color) !important;
+                color: #ffffff !important;
+                font-weight: 600;
+            }
+
+            /* Adjustments Card & Segmented Subnav Pill */
+            .ve-panel-card {
+                background: var(--card-bg);
+                border: 1px solid var(--border-color);
+                border-radius: 14px;
+                padding: 10px 12px;
+                margin-bottom: 7px;
+            }
+            .ve-adjust-subnav {
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                width: 100%;
+                gap: 3px;
+                background: var(--bg-color);
+                border: 1px solid var(--border-color);
+                border-radius: 999px;
+                padding: 3px;
+                margin-bottom: 11px;
+            }
+            .ve-subtab-btn {
+                padding: 5px 10px;
+                font-size: 11px;
+                font-weight: 500;
+                text-align: center;
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 999px;
+                color: var(--subtle-text);
+                display: block;
+                width: 100%;
+            }
+            .ve-subtab-btn:not(:disabled):hover {
+                color: #ffffff;
+                background: rgba(255, 255, 255, 0.04);
+                border-color: transparent;
+            }
+            .ve-subtab-btn.active {
+                background: #23232c !important;
+                border-color: rgba(255, 255, 255, 0.14) !important;
+                color: #ffffff !important;
+                font-weight: 600;
+            }
+
+            /* Single-row 4-column Slider Grid (matches popup .control-row) */
+            .ve-control-row {
+                display: grid;
+                grid-template-columns: 98px 20px minmax(80px, 1fr) 38px;
+                align-items: center;
+                gap: 6px;
+                margin-bottom: 10px;
+            }
+            .ve-control-row:last-child {
+                margin-bottom: 2px;
             }
             .ve-control-row.ve-disabled-perf {
                 opacity: 0.42;
@@ -1376,97 +1730,243 @@ class VideoEnhancerHUD {
             .ve-control-row.ve-disabled-perf .ve-btn-slider-reset {
                 pointer-events: none;
             }
-            .ve-control-top {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 3px;
-            }
             .ve-control-name {
-                font-size: 9.5px;
-                font-weight: 700;
-                letter-spacing: 0.5px;
-                display: inline-flex;
+                min-width: 0;
+                font-size: 11.5px;
+                font-weight: 500;
+                color: #e0e0ea;
+                display: flex;
                 align-items: center;
-                gap: 5px;
-                color: #828292;
-                text-transform: uppercase;
+                white-space: nowrap;
+                cursor: pointer;
             }
-            .ve-control-val {
-                font-size: 10px;
-                font-weight: 800;
-                color: var(--accent-color, #ff9800);
-                font-family: monospace;
+            .ve-control-name .ic {
+                margin-right: 6px;
+                opacity: 0.85;
             }
-            .ve-control-val-wrap {
-                display: inline-flex;
-                align-items: center;
-                gap: 4px;
+            .ve-control-name span {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
             }
             .ve-btn-slider-reset {
                 background: transparent;
                 border: none;
-                padding: 1px 2px;
-                color: #66667a;
-                cursor: pointer;
+                border-radius: 50%;
+                padding: 3px;
+                color: #8d8fa0;
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
-                opacity: 0.35;
-                transition: opacity 0.15s ease, color 0.15s ease, transform 0.2s ease;
+                justify-self: center;
+                opacity: 0.78;
+                transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
+                width: 20px;
+                height: 20px;
             }
-            .ve-btn-slider-reset:hover {
+            .ve-btn-slider-reset:not(:disabled):hover {
                 opacity: 1;
-                color: var(--accent-color, #ff9800);
-                transform: rotate(-45deg);
+                background: rgba(255, 255, 255, 0.06);
+                color: var(--accent-color);
+            }
+            .ve-btn-slider-reset:focus-visible {
+                opacity: 1;
+                color: var(--accent-color);
+                outline: 2px solid var(--accent-color);
+                outline-offset: 1px;
             }
             .ve-ic-reset {
-                width: 10.5px;
-                height: 10.5px;
+                width: 12px;
+                height: 12px;
                 stroke: currentColor;
-                stroke-width: 2.2;
+                stroke-width: 2;
                 fill: none;
                 stroke-linecap: round;
                 stroke-linejoin: round;
             }
+            .ve-control-val {
+                font-family: inherit;
+                font-variant-numeric: tabular-nums;
+                font-size: 11.5px;
+                font-weight: 600;
+                color: color-mix(in srgb, var(--accent-color) 82%, #ffffff);
+                cursor: pointer;
+                padding: 2px 5px;
+                border-radius: 999px;
+                width: 100%;
+                text-align: right;
+                justify-self: end;
+                transition: background 0.15s ease;
+            }
+            .ve-control-val:hover {
+                background: rgba(255, 255, 255, 0.07);
+            }
+            .ve-control-val-input {
+                width: 40px;
+                justify-self: end;
+                font-family: inherit;
+                font-size: 11.5px;
+                text-align: right;
+                background: var(--bg-color);
+                color: #ffffff;
+                border: 1px solid var(--accent-color);
+                padding: 1px 5px;
+                border-radius: 8px;
+                outline: none;
+                cursor: text;
+            }
+            .ve-control-val-input:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 1px;
+            }
+            input[type="number"].ve-control-val-input::-webkit-inner-spin-button,
+            input[type="number"].ve-control-val-input::-webkit-outer-spin-button {
+                -webkit-appearance: none;
+                margin: 0;
+            }
+            input[type="number"].ve-control-val-input {
+                -moz-appearance: textfield;
+            }
+
+            /* Range Slider with Vertical Pill Handle (matches popup) */
             .ve-range {
                 -webkit-appearance: none;
                 appearance: none;
                 width: 100%;
-                height: 4px;
-                border-radius: 0;
+                height: 3px;
+                border-radius: 999px;
                 outline: none;
                 cursor: pointer;
-                background: #1c1c24;
+                background: #262632;
                 border: none;
+            }
+            .ve-range:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 4px;
             }
             .ve-range::-webkit-slider-thumb {
                 -webkit-appearance: none;
                 appearance: none;
-                width: 7px;
-                height: 12px;
-                background: #ffffff;
-                border: 1px solid #000000;
+                width: 6px;
+                height: 14px;
+                background: #e8e8f0;
+                border: 1px solid #131318;
                 cursor: pointer;
-                transform: skewX(-12deg);
-                border-radius: 0;
-                transition: background 0.1s;
+                border-radius: 999px;
+                box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+                transition: background 0.12s ease, transform 0.1s ease;
             }
-            .ve-range::-webkit-slider-thumb:hover {
-                background: var(--accent-color, #ff9800);
+            .ve-range:not(:disabled)::-webkit-slider-thumb:hover {
+                background: #ffffff;
+                transform: scale(1.12);
             }
             .ve-range::-moz-range-thumb {
-                width: 7px;
-                height: 12px;
-                background: #ffffff;
-                border: 1px solid #000000;
+                width: 6px;
+                height: 14px;
+                background: #e8e8f0;
+                border: 1px solid #131318;
                 cursor: pointer;
-                transform: skewX(-12deg);
-                border-radius: 0;
-                transition: background 0.1s;
+                border-radius: 999px;
+                box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+                transition: background 0.12s ease, transform 0.1s ease;
             }
-            .ve-range::-moz-range-thumb:hover {
-                background: var(--accent-color, #ff9800);
+            .ve-range:not(:disabled)::-moz-range-thumb:hover {
+                background: #ffffff;
+                transform: scale(1.12);
+            }
+            .ve-range::-moz-range-track {
+                background: transparent;
+                height: 3px;
+                border-radius: 999px;
+            }
+            .ve-range::-moz-range-progress {
+                background: var(--accent-color);
+                height: 3px;
+                border-radius: 999px;
+            }
+
+            /* Warmth Style Select inside HDR & Detail */
+            .ve-select-row {
+                margin-top: 8px;
+                padding-top: 8px;
+                border-top: 1px solid var(--border-color);
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+            }
+            .ve-select-label {
+                font-size: 11px;
+                font-weight: 500;
+                color: #c8c8d4;
+                white-space: nowrap;
+            }
+            .ve-control-select {
+                flex: 1;
+                min-width: 0;
+                max-width: 178px;
+                padding: 5px 10px;
+                background: var(--surface-color);
+                border: 1px solid var(--border-color);
+                color: #ffffff;
+                font-size: 11px;
+                font-weight: 500;
+                font-family: inherit;
+                outline: none;
+                border-radius: 10px;
+            }
+            .ve-control-select:focus,
+            .ve-control-select:not(:disabled):hover {
+                border-color: var(--accent-color);
+            }
+            .ve-control-select:focus-visible {
+                outline: 2px solid var(--accent-color);
+                outline-offset: 2px;
+            }
+            .ve-control-select option {
+                background: #141418;
+                color: #ffffff;
+            }
+
+            /* Footer (mirrors popup .footer) */
+            .ve-footer {
+                margin-top: 2px;
+                padding-top: 8px;
+                border-top: 1px solid var(--border-color);
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                font-size: 10.5px;
+                font-weight: 500;
+                color: var(--subtle-text);
+            }
+            .ve-footer-status {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+            }
+            .ve-footer-shortcut {
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+            }
+            .ve-footer kbd {
+                background: #1a1a22;
+                border: 1px solid #2e2e3a;
+                padding: 1.5px 7px;
+                border-radius: 999px;
+                color: #e4e4ee;
+                font-family: ui-monospace, 'SF Mono', Monaco, Consolas, monospace;
+                font-size: 9.5px;
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                *, *::before, *::after {
+                    animation-duration: 0.01ms !important;
+                    animation-iteration-count: 1 !important;
+                    transition-duration: 0.01ms !important;
+                    scroll-behavior: auto !important;
+                }
             }
         `;
         this.shadow.appendChild(style);
@@ -1475,198 +1975,170 @@ class VideoEnhancerHUD {
         wrapper.className = 've-hud-wrapper';
         wrapper.innerHTML = `
             <!-- OSD Pill -->
-            <div id="ve-osd" class="ve-osd-pill">
+            <div id="ve-osd" class="ve-osd-pill" role="status" aria-live="polite">
                 <span class="unskew">
                     <span class="ve-brand-tag"><span>HDR</span></span>
-                    <span id="ve-osd-text">VIDEO ENHANCER</span>
+                    <span id="ve-osd-text">Video Enhancer</span>
                 </span>
             </div>
 
             <!-- Mini HUD -->
-            <div id="ve-mini-hud" class="ve-mini-hud" title="Drag to move • Click TWEAK to expand • Double-click to reset">
-                <span class="unskew">
-                    <span class="ve-live-dot">●</span>
-                    <span class="ve-mini-status" id="ve-mini-status">HDR · ACTIVE</span>
+            <div id="ve-mini-hud" class="ve-mini-hud" title="Drag to move • Click Tweak to expand • Double-click to reset">
+                <span class="ve-mini-info">
+                    <span class="ve-live-dot" aria-hidden="true"></span>
+                    <span class="ve-mini-status" id="ve-mini-status">HDR · Balanced</span>
                 </span>
-                <button type="button" id="ve-btn-open-hud" class="ve-skew-btn ve-mini-btn" title="Open Quick-Tweak Panel (Alt+Shift+H)">
-                    <span class="unskew">
-                        <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-                        TWEAK
-                    </span>
+                <button type="button" id="ve-btn-open-hud" class="ve-skew-btn ve-mini-btn" title="Open Quick Tweak Panel (Alt+Shift+H)" aria-label="Open Quick Tweak panel">
+                    <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                    <span>Tweak</span>
                 </button>
             </div>
 
             <!-- Backdrop for outside click dismissal -->
             <div id="ve-backdrop" class="ve-backdrop"></div>
 
-            <!-- Fullscreen Tweak Panel -->
-            <div id="ve-tweak-panel" class="ve-tweak-panel">
+            <!-- Quick Tweak Panel -->
+            <div id="ve-tweak-panel" class="ve-tweak-panel" role="dialog" aria-label="Video Enhancer Quick Tweak">
                 <div class="ve-header" id="ve-header" title="Drag to reposition panel • Double-click to reset">
                     <div class="ve-brand">
                         <span class="ve-brand-tag"><span>HDR</span></span>
-                        <span>QUICK TWEAK</span>
-                        <svg class="ic" style="opacity: 0.45; margin-left: 2px;" viewBox="0 0 24 24"><circle cx="9" cy="5" r="1.5"/><circle cx="15" cy="5" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="19" r="1.5"/><circle cx="15" cy="19" r="1.5"/></svg>
+                        <span>Quick Tweak</span>
+                        <svg class="ic ve-drag-grip" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="5" r="1.5"/><circle cx="15" cy="5" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="19" r="1.5"/><circle cx="15" cy="19" r="1.5"/></svg>
                     </div>
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                        <label class="ve-toggle" title="Toggle Enhancer Engine">
+                    <div class="ve-header-actions">
+                        <label class="ve-toggle" title="Toggle Enhancer Engine" aria-label="Toggle Enhancer Engine">
                             <input type="checkbox" id="ve-toggle-enabled">
                             <div class="ve-toggle-track"></div>
                             <div class="ve-toggle-thumb"></div>
                         </label>
-                        <button type="button" id="ve-btn-close-hud" class="ve-close-btn" title="Close Panel (Esc)">
-                            <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                        <button type="button" id="ve-btn-close-hud" class="ve-close-btn" title="Close Panel (Esc)" aria-label="Close quick tweak panel">
+                            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                         </button>
                     </div>
                 </div>
 
-                <div class="ve-scope-bar">
-                    <span class="ve-scope-tag" id="ve-scope-label">GLOBAL</span>
-                    <button type="button" id="ve-btn-reset-site" class="ve-skew-btn ve-reset-site-btn" title="Reset site to global defaults">
-                        <span class="unskew">RESET SITE</span>
-                    </button>
+                <div class="ve-scope-bar" id="ve-scope-bar">
+                    <span class="ve-scope-info">
+                        <svg class="ve-scope-ic ve-scope-ic-global" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                        <svg class="ve-scope-ic ve-scope-ic-site" viewBox="0 0 24 24" aria-hidden="true" style="display: none;"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
+                        <span class="ve-scope-tag" id="ve-scope-label">Global</span>
+                    </span>
                 </div>
 
-                <div style="display: flex; justify-content: space-between; align-items: center; margin: 8px 0 6px 0;">
-                    <div class="ve-section-title" style="margin: 0;">ACTIVE PRESET</div>
-                    <button type="button" id="ve-btn-reset-preset" class="ve-skew-btn ve-mini-btn" title="Reset active preset to factory defaults" style="padding: 2px 7px; font-size: 8.5px; border-color: #383848;">
-                        <span class="unskew">RESET</span>
+                <div class="ve-section-header">
+                    <span class="ve-section-title">Presets</span>
+                    <button type="button" id="ve-btn-reset-preset" class="ve-text-action-btn" title="Reset active preset to factory defaults" aria-label="Reset active preset to factory defaults">
+                        <svg class="ve-ic-mini" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                        <span>Reset</span>
                     </button>
                 </div>
                 <div class="ve-preset-grid" id="ve-preset-grid"></div>
 
-                <div class="ve-section-header">
-                    <div class="ve-section-title">ADJUSTMENTS</div>
-                    <div class="ve-adjust-subnav">
-                        <button type="button" class="ve-skew-btn ve-subtab-btn active" id="ve-subtab-basic">
-                            <span class="unskew">BASIC TONE</span>
-                        </button>
-                        <button type="button" class="ve-skew-btn ve-subtab-btn" id="ve-subtab-hdr">
-                            <span class="unskew">HDR & DETAIL</span>
-                        </button>
+                <div class="ve-panel-card">
+                    <div class="ve-adjust-subnav" role="tablist" aria-label="Adjustment groups">
+                        <button type="button" class="ve-skew-btn ve-subtab-btn active" id="ve-subtab-basic" role="tab" aria-selected="true" aria-controls="ve-subview-basic">Basic Tone</button>
+                        <button type="button" class="ve-skew-btn ve-subtab-btn" id="ve-subtab-hdr" role="tab" aria-selected="false" aria-controls="ve-subview-hdr">HDR &amp; Detail</button>
+                    </div>
+
+                    <!-- Subview: Basic Tone -->
+                    <div id="ve-subview-basic" role="tabpanel" aria-labelledby="ve-subtab-basic">
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-brightness"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg><span>Brightness</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="brightness" title="Reset Brightness to default" aria-label="Reset Brightness to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-brightness" min="50" max="150" value="100">
+                            <span class="ve-control-val" id="ve-val-brightness" title="Click to type value">100%</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-contrast"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg><span>Contrast</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="contrast" title="Reset Contrast to default" aria-label="Reset Contrast to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-contrast" min="75" max="135" value="100">
+                            <span class="ve-control-val" id="ve-val-contrast" title="Click to type value">100%</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-saturate"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg><span>Saturation</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="saturate" title="Reset Saturation to default" aria-label="Reset Saturation to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-saturate" min="50" max="200" value="100">
+                            <span class="ve-control-val" id="ve-val-saturate" title="Click to type value">100%</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-vibrance"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="12" r="4.5"/><circle cx="15" cy="12" r="4.5"/></svg><span>Vibrance</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="vibrance" title="Reset Vibrance to default" aria-label="Reset Vibrance to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-vibrance" min="0" max="100" value="0">
+                            <span class="ve-control-val" id="ve-val-vibrance" title="Click to type value">Off</span>
+                        </div>
+                    </div>
+
+                    <!-- Subview: HDR & Detail -->
+                    <div id="ve-subview-hdr" role="tabpanel" aria-labelledby="ve-subtab-hdr" style="display: none;">
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-shadowBoost"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>Shadow Boost</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="shadowBoost" title="Reset Shadow Boost to default" aria-label="Reset Shadow Boost to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-shadowBoost" min="0" max="100" value="0">
+                            <span class="ve-control-val" id="ve-val-shadowBoost" title="Click to type value">Off</span>
+                        </div>
+
+                        <div class="ve-control-row" title="Softens clipped bright highlights">
+                            <label class="ve-control-name" for="ve-slider-highlights"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18"/></svg><span>Highlights</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="highlights" title="Reset Highlights to default" aria-label="Reset Highlights to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-highlights" min="0" max="100" value="0">
+                            <span class="ve-control-val" id="ve-val-highlights" title="Click to type value">Off</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-sharpness"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 22 22 22"/></svg><span>Sharpness</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="sharpness" title="Reset Sharpness to default" aria-label="Reset Sharpness to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-sharpness" min="0" max="100" value="0">
+                            <span class="ve-control-val" id="ve-val-sharpness" title="Click to type value">Off</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-warmth"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg><span>Warmth</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="warmth" title="Reset Warmth to default" aria-label="Reset Warmth to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-warmth" min="-30" max="30" value="0">
+                            <span class="ve-control-val" id="ve-val-warmth" title="Click to type value">0°</span>
+                        </div>
+
+                        <div class="ve-control-row">
+                            <label class="ve-control-name" for="ve-slider-tint"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="21"/></svg><span>Tint</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="tint" title="Reset Tint to default" aria-label="Reset Tint to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-tint" min="-30" max="30" value="0">
+                            <span class="ve-control-val" id="ve-val-tint" title="Click to type value">Off</span>
+                        </div>
+
+                        <div class="ve-select-row" id="ve-warmth-mode-container" style="display: none;">
+                            <label class="ve-select-label" for="ve-warmthMode">Warmth Style</label>
+                            <select class="ve-control-select" id="ve-warmthMode">
+                                <option value="simple">Simple: Uniform Shift</option>
+                                <option value="cinematic">Cinematic: Split Tone</option>
+                            </select>
+                        </div>
                     </div>
                 </div>
 
-                <!-- Subview: Basic Tone -->
-                <div id="ve-subview-basic">
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>BRIGHTNESS</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="brightness" title="Reset Brightness to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-brightness">100%</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-brightness" min="50" max="150" value="100">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>CONTRAST</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="contrast" title="Reset Contrast to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-contrast">100%</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-contrast" min="75" max="135" value="100">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>SATURATION</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="saturate" title="Reset Saturation to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-saturate">100%</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-saturate" min="50" max="200" value="100">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><polygon points="6 3 18 3 22 9 12 22 2 9"/></svg>VIBRANCE</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="vibrance" title="Reset Vibrance to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-vibrance">OFF</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-vibrance" min="0" max="100" value="0">
-                    </div>
-                </div>
-
-                <!-- Subview: HDR & Detail -->
-                <div id="ve-subview-hdr" style="display: none;">
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>SHADOW BOOST</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="shadowBoost" title="Reset Shadow Boost to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-shadowBoost">OFF</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-shadowBoost" min="0" max="100" value="0">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18"/></svg>HIGHLIGHT ROLLOFF</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="highlights" title="Reset Highlight Rolloff to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-highlights">OFF</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-highlights" min="0" max="100" value="0">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><polygon points="12 2 2 22 22 22"/></svg>SHARPNESS</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="sharpness" title="Reset Sharpness to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-sharpness">OFF</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-sharpness" min="0" max="100" value="0">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/></svg>WARMTH</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="warmth" title="Reset Warmth to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-warmth">0°</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-warmth" min="-30" max="30" value="0">
-                    </div>
-
-                    <div class="ve-control-row">
-                        <div class="ve-control-top">
-                            <span class="ve-control-name"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><line x1="12" y1="3" x2="12" y2="21"/></svg>TINT</span>
-                            <div class="ve-control-val-wrap">
-                                <button type="button" class="ve-btn-slider-reset" data-slider="tint" title="Reset Tint to default">
-                                    <svg viewBox="0 0 24 24" class="ve-ic-reset"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
-                                </button>
-                                <span class="ve-control-val" id="ve-val-tint">0</span>
-                            </div>
-                        </div>
-                        <input type="range" class="ve-range" id="ve-slider-tint" min="-30" max="30" value="0">
-                    </div>
+                <div class="ve-footer">
+                    <span id="ve-footer-status" class="ve-footer-status"><span class="ve-live-dot" aria-hidden="true"></span><span id="ve-footer-status-text">Active</span></span>
+                    <span class="ve-footer-shortcut"><kbd>Alt+Shift+H</kbd> Toggle</span>
                 </div>
             </div>
         `;
@@ -1678,10 +2150,14 @@ class VideoEnhancerHUD {
         this.miniStatus = this.shadow.getElementById('ve-mini-status');
         this.panel = this.shadow.getElementById('ve-tweak-panel');
         this.backdrop = this.shadow.getElementById('ve-backdrop');
+        this.scopeBar = this.shadow.getElementById('ve-scope-bar');
         this.scopeLabel = this.shadow.getElementById('ve-scope-label');
-        this.resetSiteBtn = this.shadow.getElementById('ve-btn-reset-site');
         this.enabledToggle = this.shadow.getElementById('ve-toggle-enabled');
         this.presetGrid = this.shadow.getElementById('ve-preset-grid');
+        this.footerStatus = this.shadow.getElementById('ve-footer-status');
+        this.footerStatusText = this.shadow.getElementById('ve-footer-status-text');
+        this.warmthModeSelect = this.shadow.getElementById('ve-warmthMode');
+        this.warmthModeContainer = this.shadow.getElementById('ve-warmth-mode-container');
     }
 
     bindEvents() {
@@ -1701,16 +2177,18 @@ class VideoEnhancerHUD {
         this.enabledToggle?.addEventListener('change', (e) => {
             e.stopPropagation();
             if (!this.currentSettings) return;
+            if (this.rawStoredData?.globalPaused) {
+                e.target.checked = false;
+                this.currentSettings.enabled = false;
+                this.updateStatusIndicators();
+                this.showOSD('Globally paused');
+                return;
+            }
             this.currentSettings.enabled = e.target.checked;
             applyFilters(this.currentSettings);
+            this.updateStatusIndicators();
             this.saveWorkingSettings();
-            this.showOSD(this.currentSettings.enabled ? 'ENHANCER: ACTIVE' : 'ENHANCER: BYPASS');
-        });
-
-        // Reset Site Button
-        this.resetSiteBtn?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.resetSiteOverride();
+            this.showOSD(this.currentSettings.enabled ? 'Enhancer Active' : 'Enhancer Bypassed');
         });
 
         // Reset Preset Button
@@ -1728,23 +2206,30 @@ class VideoEnhancerHUD {
         subBasic?.addEventListener('click', (e) => {
             e.stopPropagation();
             subBasic.classList.add('active');
+            subBasic.setAttribute('aria-selected', 'true');
             subHdr?.classList.remove('active');
+            subHdr?.setAttribute('aria-selected', 'false');
             viewBasic.style.display = 'block';
             viewHdr.style.display = 'none';
+            if (this.isOpen) this.applySavedPosition();
         });
 
         subHdr?.addEventListener('click', (e) => {
             e.stopPropagation();
             subHdr.classList.add('active');
+            subHdr.setAttribute('aria-selected', 'true');
             subBasic?.classList.remove('active');
+            subBasic?.setAttribute('aria-selected', 'false');
             viewHdr.style.display = 'block';
             viewBasic.style.display = 'none';
+            if (this.isOpen) this.applySavedPosition();
         });
 
-        // Sliders
+        // Sliders & Click-to-Type Readouts
         const sliderKeys = ['brightness', 'contrast', 'saturate', 'vibrance', 'shadowBoost', 'highlights', 'sharpness', 'warmth', 'tint'];
         sliderKeys.forEach((key) => {
             const slider = this.shadow.getElementById(`ve-slider-${key}`);
+            const labelEl = this.shadow.getElementById(`ve-val-${key}`);
             if (!slider) return;
 
             slider.addEventListener('input', (e) => {
@@ -1755,12 +2240,32 @@ class VideoEnhancerHUD {
 
             slider.addEventListener('dblclick', (e) => {
                 e.stopPropagation();
+                if (slider.disabled) return;
                 const activeP = this.currentSettings?.activePreset || DEFAULT_ACTIVE_PRESET;
                 const factory = PRESET_DEFAULTS[activeP] || PRESET_DEFAULTS.balanced;
                 const defVal = factory[key] !== undefined ? factory[key] : (SLIDER_RANGES[key]?.def ?? 0);
                 slider.value = defVal;
                 this.onSliderInput(key, defVal);
             });
+
+            if (labelEl) {
+                this.makeValueDisplayEditable(labelEl, key);
+            }
+        });
+
+        // Warmth Style Selector
+        this.warmthModeSelect?.addEventListener('change', (e) => {
+            e.stopPropagation();
+            if (!this.currentSettings) return;
+            const activeKey = this.currentSettings.activePreset || DEFAULT_ACTIVE_PRESET;
+            if (!this.currentSettings.presets) this.currentSettings.presets = deepClone(PRESET_DEFAULTS);
+            if (!this.currentSettings.presets[activeKey]) {
+                this.currentSettings.presets[activeKey] = deepClone(PRESET_DEFAULTS[activeKey] || PRESET_DEFAULTS.balanced);
+            }
+            this.currentSettings.presets[activeKey].warmthMode = e.target.value;
+            applyFilters(this.currentSettings);
+            this.broadcastLiveSettings();
+            this.saveWorkingSettings();
         });
 
         // Individual Slider Reset Buttons
@@ -1769,7 +2274,7 @@ class VideoEnhancerHUD {
                 e.stopPropagation();
                 const key = btn.dataset.slider;
                 const slider = this.shadow.getElementById(`ve-slider-${key}`);
-                if (!slider) return;
+                if (!slider || slider.disabled) return;
 
                 const activeP = this.currentSettings?.activePreset || DEFAULT_ACTIVE_PRESET;
                 const factory = PRESET_DEFAULTS[activeP] || PRESET_DEFAULTS.balanced;
@@ -1789,11 +2294,14 @@ class VideoEnhancerHUD {
             'touchstart', 'touchmove', 'touchend', 'touchcancel',
             'keydown', 'keyup', 'keypress', 'wheel'
         ];
+        const HOST_PASSTHROUGH_EVENTS = new Set(['mousemove', 'pointermove', 'pointerover', 'pointerout']);
 
         ISOLATED_EVENTS.forEach(evt => {
             this.panel?.addEventListener(evt, (e) => {
                 e.stopPropagation();
                 if (evt === 'keydown' && e.key === 'Escape') {
+                    const realTarget = e.composedPath ? e.composedPath()[0] : e.target;
+                    if (realTarget?.classList?.contains('ve-control-val-input')) return;
                     e.preventDefault();
                     this.closeTweakPanel();
                 }
@@ -1801,9 +2309,11 @@ class VideoEnhancerHUD {
             this.miniHud?.addEventListener(evt, (e) => {
                 e.stopPropagation();
             });
-            this.host.addEventListener(evt, (e) => {
-                e.stopPropagation();
-            });
+            if (!HOST_PASSTHROUGH_EVENTS.has(evt)) {
+                this.host.addEventListener(evt, (e) => {
+                    e.stopPropagation();
+                });
+            }
         });
 
         // Draggable panel by its header
@@ -1820,7 +2330,7 @@ class VideoEnhancerHUD {
                 e.stopPropagation();
                 hasPanelDragged = true;
 
-                const panelWidth = this.panel.offsetWidth || 310;
+                const panelWidth = this.panel.offsetWidth || 336;
                 const panelHeight = this.panel.offsetHeight || 440;
 
                 const targetLeft = e.clientX - panelGrabOffsetX;
@@ -1857,7 +2367,7 @@ class VideoEnhancerHUD {
                         if (!isNaN(currentLeft) && !isNaN(currentTop)) {
                             const bounds = this.getContainerBounds();
                             const { width: miniWidth, height: miniHeight } = this.getMiniHudDimensions();
-                            const panelWidth = this.panel.offsetWidth || 310;
+                            const panelWidth = this.panel.offsetWidth || 336;
                             const panelHeight = this.panel.offsetHeight || 440;
                             const playerRight = bounds.left + bounds.width;
                             const playerBottom = bounds.top + bounds.height;
@@ -2053,9 +2563,6 @@ class VideoEnhancerHUD {
             this.closeTweakPanel();
         };
         window.addEventListener('pointerdown', handleOutsideDismiss, true);
-        window.addEventListener('mousedown', handleOutsideDismiss, true);
-        document.addEventListener('pointerdown', handleOutsideDismiss, true);
-        document.addEventListener('mousedown', handleOutsideDismiss, true);
 
         const handleEscapeDismiss = (e) => {
             if (this.isOpen && (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27)) {
@@ -2066,207 +2573,51 @@ class VideoEnhancerHUD {
         };
         this.panel?.addEventListener('keydown', handleEscapeDismiss);
         this.backdrop?.addEventListener('keydown', handleEscapeDismiss);
-        document.addEventListener('keydown', handleEscapeDismiss, true);
-        window.addEventListener('keydown', handleEscapeDismiss, true);
 
-        // Window keyboard shortcuts for Fullscreen
-        window.addEventListener('keydown', (e) => {
-            // Close Tweak Panel first on Escape without exiting browser fullscreen
-            if (this.isOpen && (e.key === 'Escape' || e.key === 'Esc' || e.keyCode === 27)) {
-                e.preventDefault();
-                e.stopPropagation();
-                this.closeTweakPanel();
-                return;
-            }
-
-            const tag = e.target?.tagName?.toLowerCase();
-            if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return;
-
-            // Alt+Shift+H: Toggle Video / Media Quick-Tweak HUD (on any video, image or media page)
-            if (e.altKey && e.shiftKey && (e.key === 'H' || e.key === 'h')) {
-                if (!this.isHudEnabled()) return;
-                e.preventDefault();
-                e.stopPropagation();
-                this.toggleTweakPanel();
-                return;
-            }
-
-            // [ and ]: Cycle presets while in fullscreen or panel is open
-            if (this.isHudEnabled() && (document.fullscreenElement || this.isOpen || this.hasEligibleContent()) && !e.altKey && !e.ctrlKey && !e.metaKey) {
-                if (document.fullscreenElement || this.isOpen) {
-                    if (e.key === '[' || e.key === '{') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        this.cyclePreset(-1);
-                    } else if (e.key === ']' || e.key === '}') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        this.cyclePreset(1);
-                    }
-                }
-            }
-        }, true);
-
-        // Auto-show Mini HUD on mousemove / pointermove over video player, auto-hide after HUD_IDLE_TIMEOUT idle
-        let _rafMovePending = false;
-        let _lastClientX = null;
-        let _lastClientY = null;
-        let _cachedBounds = null;
-        let _lastBoundsCheck = 0;
-
-        const invalidateBounds = () => {
-            _cachedBounds = null;
-        };
-
-        const processMove = (clientX, clientY) => {
-            if (this.isDragging) return;
-            if (!this.isHudEnabled() || this.isOpen) return;
-
-            const now = Date.now();
-            if (!_cachedBounds || (now - _lastBoundsCheck > 250)) {
-                _lastBoundsCheck = now;
-                if (!this.hasEligibleContent()) {
-                    if (this.isMounted) {
-                        this.unmount();
-                    }
-                    _cachedBounds = null;
-                    return;
-                }
-                _cachedBounds = this.getContainerBounds();
-            }
-
-            const bounds = _cachedBounds;
-            if (!bounds || !bounds.isPlayer || !this.isPlayerInView(bounds)) {
-                if (this.isMounted && !this.isOpen) {
-                    this.unmount();
-                }
-                return;
-            }
-
-            // Only trigger if cursor is inside the video player boundary or hovering the Mini HUD
-            if (typeof clientX === 'number') {
-                const buffer = 10;
-                const isOverPlayer = (
-                    clientX >= (bounds.left - buffer) &&
-                    clientX <= (bounds.right + buffer) &&
-                    clientY >= (bounds.top - buffer) &&
-                    clientY <= (bounds.bottom + buffer)
-                );
-                let isOverMini = Boolean(this.isMiniHovered);
-                if (!isOverMini && this.miniHud) {
-                    const mRect = this.miniHud.getBoundingClientRect();
-                    if (clientX >= mRect.left && clientX <= mRect.right &&
-                        clientY >= mRect.top && clientY <= mRect.bottom) {
-                        isOverMini = true;
-                    }
-                }
-                if (!isOverPlayer && !isOverMini) {
-                    return;
-                }
-            }
-
-            if (!this.isMounted) {
-                this.mount();
-            }
-
-            if (!this.miniHud?.style?.left) {
-                this.applySavedPosition();
-            }
-            this.bindPlayerHoverListeners();
-
-            if (this.miniHud) {
-                this.miniHud.style.display = '';
-                this.miniHud.classList.remove('hidden');
-                this.miniHud.classList.add('visible');
-            }
-            clearTimeout(this.mouseIdleTimer);
-            this.mouseIdleTimer = setTimeout(() => {
-                if (!this.isOpen && !this.isMiniHovered) {
-                    this.miniHud?.classList.remove('visible');
-                }
-            }, HUD_IDLE_TIMEOUT);
-        };
-
-        this.handleMouseMove = (e) => {
-            if (!e) {
-                processMove(null, null);
-                return;
-            }
-
-            _lastClientX = e.clientX;
-            _lastClientY = e.clientY;
-
-            if (_rafMovePending) return;
-            _rafMovePending = true;
-
-            requestAnimationFrame(() => {
-                _rafMovePending = false;
-                processMove(_lastClientX, _lastClientY);
-            });
-        };
-
-        const moveEvent = window.PointerEvent ? 'pointermove' : 'mousemove';
-        document.addEventListener(moveEvent, this.handleMouseMove, { capture: true, passive: true });
-        window.addEventListener('resize', invalidateBounds, { passive: true });
-        window.addEventListener('scroll', invalidateBounds, { passive: true });
+        const captureOpts = { capture: true, passive: true };
+        window.addEventListener('mousemove', this.handleMouseMove, captureOpts);
+        window.addEventListener('pointermove', this.handleMouseMove, captureOpts);
 
         // Fullscreen change handler to re-mount host into active fullscreen element
         // and maintain proportional HUD position across windowed and fullscreen modes
         const handleFullscreen = () => {
-            this.mount();
-            this.applySavedPosition();
-            if (this.isHudEnabled()) {
+            if (!this.isFullscreen()) {
+                this.osd?.classList.remove('visible');
+                clearTimeout(this.osdTimer);
+                if (!this.isHudAllowed() && !this.isOpen) {
+                    this.unmount();
+                    return;
+                }
+            }
+            if (this.isHudAllowed()) {
+                this.mount();
+                this.applySavedPosition();
                 this.flashMiniHud();
             }
             // Reflow safety: re-apply after fullscreen layout reflow stabilizes
             setTimeout(() => {
-                this.mount();
-                this.applySavedPosition();
+                if (!this.isFullscreen() && !this.isHudAllowed() && !this.isOpen) {
+                    this.unmount();
+                    return;
+                }
+                if (this.isHudAllowed()) {
+                    this.mount();
+                    this.applySavedPosition();
+                }
             }, 60);
         };
         document.addEventListener('fullscreenchange', handleFullscreen);
         document.addEventListener('webkitfullscreenchange', handleFullscreen);
         window.addEventListener('resize', () => {
-            this.applySavedPosition();
-        }, { passive: true });
-        window.addEventListener('scroll', () => {
-            this.applySavedPosition();
-        }, { passive: true, capture: true });
-        document.addEventListener('scroll', () => {
-            this.applySavedPosition();
-        }, { passive: true, capture: true });
-    }
-
-    onIframeMouseActivity() {
-        if (isSearchEnginePage()) return;
-        if (!this.isHudEnabled()) return;
-
-        const iframe = findVideoPlayerIframe();
-        if (!iframe) return;
-
-        this._lastIframeMouseTime = Date.now();
-        this._hasIframeMouseActivity = true;
-
-        const bounds = this.getContainerBounds();
-        if (bounds && bounds.isPlayer && this.isPlayerInView(bounds)) {
-            if (!this.isMounted) {
-                this.mount();
-            }
-            if (!this.miniHud?.style?.left) {
+            if (this.isMounted || this.isOpen) {
                 this.applySavedPosition();
             }
-            if (this.miniHud) {
-                this.miniHud.style.display = '';
-                this.miniHud.classList.remove('hidden');
-                this.miniHud.classList.add('visible');
+        }, { passive: true });
+        window.addEventListener('scroll', () => {
+            if (this.isMounted || this.isOpen) {
+                this.applySavedPosition();
             }
-            clearTimeout(this.mouseIdleTimer);
-            this.mouseIdleTimer = setTimeout(() => {
-                if (!this.isOpen && !this.isMiniHovered) {
-                    this.miniHud?.classList.remove('visible');
-                }
-            }, HUD_IDLE_TIMEOUT);
-        }
+        }, { passive: true, capture: true });
     }
 
     isValidVideoElement(v) {
@@ -2286,29 +2637,7 @@ class VideoEnhancerHUD {
         const isPlaying = !v.paused;
         const hasPlayed = v.currentTime > 0;
 
-        const host = window.location.hostname.toLowerCase();
-        const path = window.location.pathname.toLowerCase();
-        const isDedicatedVideoSite = (
-            path.startsWith('/watch') ||
-            host.includes('youtube.com') ||
-            host.includes('netflix.com') ||
-            host.includes('vimeo.com') ||
-            host.includes('twitch.tv') ||
-            host.includes('dailymotion.com') ||
-            host.includes('bilibili.com') ||
-            host.includes('crunchyroll.com') ||
-            host.includes('disneyplus.com') ||
-            host.includes('primevideo.com') ||
-            host.includes('hulu.com') ||
-            host.includes('hbomax.com') ||
-            host.includes('max.com')
-        );
-
-        if (isPlaying || hasPlayed) {
-            return true;
-        }
-
-        if (isDedicatedVideoSite && v.readyState >= 1) {
+        if (isPlaying || hasPlayed || v.readyState >= 1 || v.duration > 0 || v.currentSrc || v.src || v.querySelector('source')) {
             return true;
         }
 
@@ -2326,28 +2655,39 @@ class VideoEnhancerHUD {
         return false;
     }
 
+    isEligiblePage() {
+        const host = (window.location.hostname || '').toLowerCase();
+        return host.includes('reanime') ||
+               host.includes('aniwatch') ||
+               host.includes('hianime') ||
+               host.includes('crunchyroll') ||
+               host.includes('9anime');
+    }
+
     hasEligibleContent() {
+        // Search engine result pages should NEVER mount the HUD
+        if (isSearchEnginePage()) return false;
+
         // Child iframes should never mount a HUD - only the top window hosts the HUD
         if (window.top !== window.self) return false;
 
-        // Search engine result pages should NEVER mount the HUD
-        if (isSearchEnginePage()) return false;
+        // Active iframe player reported mouse activity
+        if (this._hasIframeMouseActivity) return true;
 
         // 1. If this frame contains an active visible video element
         if (this.hasVideo()) return true;
 
-        // 2. If this page hosts a visible video player iframe with recent mouse activity or confirmed video
-        const iframe = findVideoPlayerIframe();
-        if (iframe) {
-            if (this._lastIframeMouseTime && (Date.now() - this._lastIframeMouseTime < 3000)) {
-                return true;
-            }
-            if (_iframeHasContentScript) {
-                return true;
-            }
+        // 2. If this page hosts a visible video player iframe (e.g. reanime.to), top frame hosts the HUD for it
+        if (findVideoPlayerIframe()) {
+            return true;
         }
 
-        // 3. Image enhancement (ONLY if explicitly enabled by user and not on search engines)
+        // 3. Eligible anime/video streaming sites (e.g. reanime.to/home)
+        if (this.isEligiblePage()) {
+            return true;
+        }
+
+        // 4. Image enhancement (ONLY if explicitly enabled by user and not on search engines)
         if (this.currentSettings?.enableImages && !isSearchEnginePage()) {
             const imgs = document.querySelectorAll('img');
             for (let i = 0; i < imgs.length; i++) {
@@ -2361,26 +2701,85 @@ class VideoEnhancerHUD {
         return false;
     }
 
+    applyTheme(color) {
+        if (!color) return;
+        this.themeColor = color;
+        if (!this._domBuilt) return;
+        const textCol = getLuminanceContrast(color);
+        this.host.style.setProperty('--accent-color', color);
+        this.host.style.setProperty('--accent-text', textCol);
+        if (this.shadow) {
+            if (this.shadow.host) {
+                this.shadow.host.style.setProperty('--accent-color', color);
+                this.shadow.host.style.setProperty('--accent-text', textCol);
+            }
+            if (this.panel) {
+                this.panel.style.setProperty('--accent-color', color);
+                this.panel.style.setProperty('--accent-text', textCol);
+            }
+            if (this.miniHud) {
+                this.miniHud.style.setProperty('--accent-color', color);
+                this.miniHud.style.setProperty('--accent-text', textCol);
+            }
+            if (this.osd) {
+                this.osd.style.setProperty('--accent-color', color);
+                this.osd.style.setProperty('--accent-text', textCol);
+            }
+            const dot = this.shadow.getElementById('ve-dot');
+            if (dot) dot.style.background = color;
+            const liveBadge = this.shadow.getElementById('ve-live-badge');
+            if (liveBadge) liveBadge.style.color = color;
+            this.shadow.querySelectorAll('.ve-range').forEach(slider => {
+                const val = parseFloat(slider.value);
+                if (!isNaN(val)) this.updateSliderFill(slider, val);
+            });
+        }
+    }
+
+    isFullscreen() {
+        if (this._iframeIsFullscreen || this._parentIsFullscreen) return true;
+        if (document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement) {
+            return true;
+        }
+        if (Math.abs(window.innerHeight - screen.height) <= 4 && Math.abs(window.innerWidth - screen.width) <= 4) {
+            return true;
+        }
+        if (window.top !== window.self) {
+            if (Math.abs(window.innerWidth - screen.width) <= 15 && Math.abs(window.innerHeight - screen.height) <= 15) {
+                return true;
+            }
+        }
+        const videos = document.querySelectorAll('video');
+        for (let i = 0; i < videos.length; i++) {
+            const v = videos[i];
+            if (v && (v.webkitDisplayingFullscreen || v.webkitPresentationMode === 'fullscreen')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     isHudEnabled() {
-        return this.currentSettings ? (this.currentSettings.enableHud !== false) : true;
+        return this.currentSettings ? Boolean(this.currentSettings.enableHud) : false;
+    }
+
+    isHudAllowed() {
+        return this.isHudEnabled();
     }
 
     setHudEnabled(enabled) {
         if (!this.currentSettings) this.currentSettings = {};
-        this.currentSettings.enableHud = enabled;
-        if (!enabled) {
+        this.currentSettings.enableHud = Boolean(enabled);
+        if (!this.isHudEnabled()) {
             this.unmount();
-        } else {
+        } else if (this.hasEligibleContent()) {
             this.mount();
-            this.showOSD('VIDEO HUD ENABLED');
             this.flashMiniHud();
         }
     }
 
     flashMiniHud() {
-        if (!this.isMounted || !this.isHudEnabled() || this.isOpen) return;
-        const bounds = this.getContainerBounds();
-        if (!bounds || !bounds.isPlayer || !this.isPlayerInView(bounds)) return;
+        if (!this._domBuilt || !this.isMounted || !this.isHudAllowed() || this.isOpen) return;
         this.miniHud?.classList.remove('hidden');
         this.miniHud?.classList.add('visible');
         clearTimeout(this.mouseIdleTimer);
@@ -2391,14 +2790,8 @@ class VideoEnhancerHUD {
         }, HUD_IDLE_TIMEOUT);
     }
 
-    mount() {
-        if (!this.isHudEnabled() || !this.hasEligibleContent()) {
-            this.unmount();
-            return;
-        }
-
-        const bounds = this.getContainerBounds();
-        if (!bounds || !bounds.isPlayer) {
+    mount(forceForOsd = false) {
+        if (!forceForOsd && !this.isOpen && (!this.isHudAllowed() || !this.hasEligibleContent())) {
             this.unmount();
             return;
         }
@@ -2413,6 +2806,8 @@ class VideoEnhancerHUD {
             target = target.parentElement || document.body || document.documentElement;
         }
 
+        this.ensureBuilt();
+
         if (this.host.parentElement !== target) {
             target.appendChild(this.host);
         }
@@ -2426,14 +2821,23 @@ class VideoEnhancerHUD {
         this.host.style.zIndex = '2147483647';
         this.host.style.pointerEvents = 'none';
 
+        if (!this.isOpen) {
+            this.panel?.classList.remove('open');
+            this.backdrop?.classList.remove('open');
+        }
+
+        if (!this.isHudAllowed()) {
+            this.miniHud?.classList.remove('visible');
+            this.miniHud?.classList.add('hidden');
+            if (this.miniHud) this.miniHud.style.display = 'none';
+        } else {
+            if (this.miniHud) this.miniHud.style.display = '';
+        }
+
         this.isMounted = true;
         this.applySavedPosition();
 
         this.bindPlayerHoverListeners();
-
-        if (window.top !== window.self && this.hasVideo()) {
-            announceIframeActive();
-        }
 
         const playerEl = this.getVideoPlayerElement();
         if (window.ResizeObserver && playerEl && this._observedPlayer !== playerEl) {
@@ -2449,54 +2853,59 @@ class VideoEnhancerHUD {
     }
 
     bindPlayerHoverListeners() {
-        if (typeof this.handleMouseMove !== 'function') return;
-        const enterEvt = window.PointerEvent ? 'pointerenter' : 'mouseenter';
-        const moveEvt = window.PointerEvent ? 'pointermove' : 'mousemove';
-        const leaveEvt = window.PointerEvent ? 'pointerleave' : 'mouseleave';
+        if (!this._domBuilt || typeof this.handleMouseMove !== 'function') return;
 
         const bindTargetEvents = (el) => {
             if (!el || el._veMouseBound) return;
             el._veMouseBound = true;
-            el.addEventListener(enterEvt, this.handleMouseMove, { capture: true, passive: true });
-            el.addEventListener(moveEvt, this.handleMouseMove, { capture: true, passive: true });
-            el.addEventListener(leaveEvt, () => {
-                if (this.isOpen || this.isMiniHovered) return;
-                clearTimeout(this.mouseIdleTimer);
-                this.mouseIdleTimer = setTimeout(() => {
-                    if (!this.isOpen && !this.isMiniHovered) {
-                        this.miniHud?.classList.remove('visible');
-                    }
-                }, 800);
-            }, { passive: true });
+            ['pointerenter', 'mouseenter', 'mouseover', 'pointerover', 'pointermove', 'mousemove'].forEach(evt => {
+                el.addEventListener(evt, this.handleMouseMove, { capture: true, passive: true });
+            });
+            ['pointerleave', 'mouseleave'].forEach(evt => {
+                el.addEventListener(evt, () => {
+                    if (this.isOpen || this.isMiniHovered) return;
+                    clearTimeout(this.mouseIdleTimer);
+                    this.mouseIdleTimer = setTimeout(() => {
+                        if (!this.isOpen && !this.isMiniHovered) {
+                            this.miniHud?.classList.remove('visible');
+                        }
+                    }, 800);
+                }, { passive: true });
+            });
         };
 
-        const playerEl = this.getVideoPlayerElement();
-        if (playerEl) {
-            bindTargetEvents(playerEl);
-            if (playerEl.parentElement) bindTargetEvents(playerEl.parentElement);
-            return;
-        }
+        const targets = [
+            this.getVideoPlayerElement(),
+            findVideoPlayerIframe(),
+            document.querySelector('.html5-video-player'),
+            document.querySelector('#movie_player'),
+            document.querySelector('[data-player]'),
+            document.querySelector('#player'),
+            document.querySelector('.player'),
+            document.querySelector('#player-container'),
+            document.querySelector('.player-container'),
+            document.querySelector('#video-player'),
+            document.querySelector('.video-player'),
+            document.querySelector('.player-wrapper'),
+            document.querySelector('#player-wrapper'),
+            document.querySelector('video')
+        ];
 
-        const iframe = findVideoPlayerIframe();
-        if (iframe) {
-            bindTargetEvents(iframe);
-            if (iframe.parentElement) bindTargetEvents(iframe.parentElement);
-            return;
-        }
-
-        const fallback = document.querySelector('.html5-video-player, #movie_player, video');
-        if (fallback) {
-            bindTargetEvents(fallback);
-            if (fallback.parentElement) bindTargetEvents(fallback.parentElement);
-        }
+        targets.forEach(el => {
+            if (!el) return;
+            bindTargetEvents(el);
+            if (el.parentElement) {
+                bindTargetEvents(el.parentElement);
+                if (el.parentElement.parentElement) {
+                    bindTargetEvents(el.parentElement.parentElement);
+                }
+            }
+        });
     }
 
     unmount() {
         this.isMounted = false;
         this.isOpen = false;
-        this.panel?.classList.remove('open');
-        this.miniHud?.classList.remove('visible');
-        this.osd?.classList.remove('visible');
         clearTimeout(this.osdTimer);
         clearTimeout(this.mouseIdleTimer);
 
@@ -2506,7 +2915,14 @@ class VideoEnhancerHUD {
             this._observedPlayer = null;
         }
 
-        if (this.host.parentElement) {
+        if (!this._domBuilt) return;
+
+        this.panel?.classList.remove('open');
+        this.backdrop?.classList.remove('open');
+        this.miniHud?.classList.remove('visible');
+        this.osd?.classList.remove('visible');
+
+        if (this.host?.parentElement) {
             this.host.parentElement.removeChild(this.host);
         }
     }
@@ -2516,6 +2932,9 @@ class VideoEnhancerHUD {
         this.hostname = hostname;
         this.currentSettings = deepClone(resolvedSettings);
 
+        const theme = data.themeColor || '#ff9800';
+        this.applyTheme(theme);
+
         if (!this.isDragging) {
             if (data.hudPosition && typeof data.hudPosition.xRatio === 'number' && typeof data.hudPosition.yRatio === 'number') {
                 this.savedPosition = data.hudPosition;
@@ -2524,16 +2943,19 @@ class VideoEnhancerHUD {
             }
         }
 
-        if (!this.isHudEnabled() || !this.hasEligibleContent()) {
+        if (!this.isHudAllowed() || !this.hasEligibleContent()) {
             this.unmount();
             return;
         }
 
-        const bounds = this.getContainerBounds();
-        if (!bounds || !bounds.isPlayer || !this.isPlayerInView(bounds)) {
-            this.unmount();
+        if (!this._domBuilt) {
+            if (window.top === window.self || this.isFullscreen()) {
+                this.mount();
+            }
             return;
         }
+
+        this.renderPresetButtons();
 
         if (this.isMounted || this.isOpen) {
             this.mount();
@@ -2542,27 +2964,44 @@ class VideoEnhancerHUD {
             }
         }
 
-        // Apply theme color
-        const theme = data.themeColor || '#ff9800';
-        const textCol = getLuminanceContrast(theme);
-        this.shadow.host.style.setProperty('--accent-color', theme);
-        this.shadow.host.style.setProperty('--accent-text', textCol);
-
-        // Update Mini HUD text
+        // Update status indicators and Tweak Panel toggle
         const isEnabled = this.currentSettings.enabled ?? true;
-        const activeName = (this.currentSettings.presetNames?.[this.currentSettings.activePreset] || this.currentSettings.activePreset || 'BALANCED').toUpperCase();
-        if (this.miniStatus) {
-            this.miniStatus.textContent = isEnabled ? `HDR · ${activeName}` : 'HDR · OFF';
-        }
-
-        // Update Tweak Panel
         if (this.enabledToggle) {
             this.enabledToggle.checked = isEnabled;
         }
+        this.updateStatusIndicators();
 
         this.updateScopeUI();
-        this.renderPresetButtons();
         this.updateSlidersUI();
+    }
+
+    updateStatusIndicators() {
+        if (!this.currentSettings) return;
+        const isPaused = Boolean(this.currentSettings.globalPaused || this.rawStoredData?.globalPaused);
+        const isEnabled = (this.currentSettings.enabled ?? true) && !isPaused;
+        const activeKey = this.currentSettings.activePreset || DEFAULT_ACTIVE_PRESET;
+        const activeName = this.currentSettings.presetNames?.[activeKey] || DEFAULT_PRESET_NAMES[activeKey] || activeKey;
+
+        if (this.enabledToggle) {
+            this.enabledToggle.disabled = isPaused;
+            this.enabledToggle.title = isPaused ? 'Globally paused' : 'Toggle enhancement';
+        }
+        if (this.miniHud) {
+            this.miniHud.classList.toggle('is-off', !isEnabled);
+        }
+        if (this.miniStatus) {
+            this.miniStatus.textContent = isEnabled ? `HDR · ${activeName}` : (isPaused ? 'HDR · Paused' : 'HDR · Off');
+        }
+        if (this.footerStatus && this.footerStatusText) {
+            this.footerStatus.classList.toggle('is-off', !isEnabled);
+            if (isPaused) {
+                this.footerStatusText.textContent = 'Paused · Global';
+            } else if (!isEnabled) {
+                this.footerStatusText.textContent = 'Bypassed';
+            } else {
+                this.footerStatusText.textContent = 'Active';
+            }
+        }
     }
 
     updateScopeUI() {
@@ -2570,10 +3009,14 @@ class VideoEnhancerHUD {
         const hasSiteOverride = Boolean(hostname && this.rawStoredData?.siteSettings?.[hostname]);
 
         if (this.scopeLabel) {
-            this.scopeLabel.textContent = hostname ? hostname.toUpperCase() : 'GLOBAL';
+            this.scopeLabel.textContent = hostname || 'Global';
         }
-        if (this.resetSiteBtn) {
-            this.resetSiteBtn.classList.toggle('visible', hasSiteOverride);
+        if (this.scopeBar) {
+            this.scopeBar.classList.toggle('has-override', hasSiteOverride);
+            const globalIc = this.scopeBar.querySelector('.ve-scope-ic-global');
+            const siteIc = this.scopeBar.querySelector('.ve-scope-ic-site');
+            if (globalIc) globalIc.style.display = hostname ? 'none' : 'inline-block';
+            if (siteIc) siteIc.style.display = hostname ? 'inline-block' : 'none';
         }
     }
 
@@ -2590,11 +3033,8 @@ class VideoEnhancerHUD {
             btn.type = 'button';
             btn.dataset.presetKey = key;
             btn.className = `ve-skew-btn ve-preset-btn ${key === activeKey ? 'active' : ''}`;
-            const label = (presetNames[key] || DEFAULT_PRESET_NAMES[key] || key).toUpperCase();
-            const span = document.createElement('span');
-            span.className = 'unskew';
-            span.textContent = label;
-            btn.appendChild(span);
+            const label = presetNames[key] || DEFAULT_PRESET_NAMES[key] || key;
+            btn.textContent = label;
             btn.title = `Switch to ${label} preset`;
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -2614,7 +3054,7 @@ class VideoEnhancerHUD {
     }
 
     updateSlidersUI() {
-        if (!this.currentSettings) return;
+        if (!this._domBuilt || !this.shadow || !this.currentSettings) return;
         const activeKey = this.currentSettings.activePreset || DEFAULT_ACTIVE_PRESET;
         const vals = this.currentSettings.presets?.[activeKey] || PRESET_DEFAULTS[activeKey] || PRESET_DEFAULTS.balanced;
         const isPerf = Boolean(this.currentSettings.performanceMode);
@@ -2638,6 +3078,64 @@ class VideoEnhancerHUD {
                 if (resetBtn) resetBtn.disabled = isPerf;
             }
         });
+
+        this.updateWarmthModeUI(vals);
+        this.updateStatusIndicators();
+    }
+
+    updateWarmthModeUI(vals) {
+        if (!this.warmthModeSelect || !this.warmthModeContainer || !vals) return;
+        const warmthVal = vals.warmth || 0;
+        const isActive = Math.abs(warmthVal) > 0;
+        this.warmthModeContainer.style.display = isActive ? 'flex' : 'none';
+        this.warmthModeSelect.disabled = !isActive;
+        if (vals.warmthMode) {
+            this.warmthModeSelect.value = vals.warmthMode;
+        }
+        if (this.isOpen) {
+            this.clampOpenPanel();
+        }
+    }
+
+    makeValueDisplayEditable(labelEl, key) {
+        labelEl.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const slider = this.shadow.getElementById(`ve-slider-${key}`);
+            if (!slider || slider.disabled) return;
+
+            const currentVal = parseInt(slider.value, 10);
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.className = 've-control-val-input';
+            input.value = currentVal;
+            input.min = slider.min;
+            input.max = slider.max;
+
+            labelEl.replaceWith(input);
+            input.focus();
+            input.select();
+
+            const commitValue = () => {
+                let newVal = parseInt(input.value, 10);
+                if (isNaN(newVal)) newVal = currentVal;
+                newVal = clamp(newVal, parseInt(slider.min, 10), parseInt(slider.max, 10));
+
+                slider.value = newVal;
+                input.replaceWith(labelEl);
+                this.onSliderInput(key, newVal);
+            };
+
+            input.addEventListener('keydown', (ev) => {
+                ev.stopPropagation();
+                if (ev.key === 'Enter') input.blur();
+                if (ev.key === 'Escape') {
+                    input.value = currentVal;
+                    input.blur();
+                }
+            });
+
+            input.addEventListener('blur', commitValue, { once: true });
+        });
     }
 
     updateValueDisplay(key, val) {
@@ -2645,9 +3143,9 @@ class VideoEnhancerHUD {
         if (!el) return;
 
         if (key === 'warmth') el.textContent = `${val > 0 ? '+' : ''}${val}°`;
-        else if (key === 'tint') el.textContent = `${val > 0 ? '+' : ''}${val}`;
+        else if (key === 'tint') el.textContent = val === 0 ? 'Off' : `${val > 0 ? '+' : ''}${val}`;
         else if (key === 'sharpness' || key === 'shadowBoost' || key === 'highlights' || key === 'vibrance') {
-            el.textContent = val === 0 ? 'OFF' : `${val}%`;
+            el.textContent = val === 0 ? 'Off' : `${val}%`;
         } else {
             el.textContent = `${val}%`;
         }
@@ -2660,8 +3158,8 @@ class VideoEnhancerHUD {
         slider.style.background = `linear-gradient(to right,
             var(--accent-color, #ff9800) 0%,
             var(--accent-color, #ff9800) ${pct}%,
-            #1c1c24 ${pct}%,
-            #1c1c24 100%)`;
+            #262632 ${pct}%,
+            #262632 100%)`;
     }
 
     broadcastLiveSettings() {
@@ -2689,6 +3187,9 @@ class VideoEnhancerHUD {
         const slider = this.shadow.getElementById(`ve-slider-${key}`);
         if (slider) this.updateSliderFill(slider, val);
         this.updateValueDisplay(key, val);
+        if (key === 'warmth') {
+            this.updateWarmthModeUI(this.currentSettings.presets[activeKey]);
+        }
 
         this.broadcastLiveSettings();
         this.debouncedSaveWorkingSettings();
@@ -2702,12 +3203,8 @@ class VideoEnhancerHUD {
         this.broadcastLiveSettings();
         this.saveWorkingSettings();
 
-        const label = (this.currentSettings.presetNames?.[presetName] || DEFAULT_PRESET_NAMES[presetName] || presetName).toUpperCase();
-        this.showOSD('PRESET CHANGED', `[ ${label} ]`);
-
-        if (this.miniStatus) {
-            this.miniStatus.textContent = `HDR · ${label}`;
-        }
+        const label = this.currentSettings.presetNames?.[presetName] || DEFAULT_PRESET_NAMES[presetName] || presetName;
+        this.showOSD('Preset', label);
 
         this.updatePresetButtonsActiveState();
         this.updateSlidersUI();
@@ -2730,8 +3227,8 @@ class VideoEnhancerHUD {
         this.broadcastLiveSettings();
         this.saveWorkingSettings();
 
-        const label = (this.currentSettings.presetNames?.[activeKey] || defaultName).toUpperCase();
-        this.showOSD('PRESET RESET', `[ ${label} ]`);
+        const label = this.currentSettings.presetNames?.[activeKey] || defaultName;
+        this.showOSD('Preset Reset', label);
 
         this.updateSlidersUI();
         this.updatePresetButtonsActiveState();
@@ -2759,7 +3256,7 @@ class VideoEnhancerHUD {
                 enableImages: this.currentSettings.enableImages,
                 activePreset: this.currentSettings.activePreset,
                 presets: this.currentSettings.presets,
-                presetVersion: '3.6.3',
+                presetVersion: PRESET_VERSION,
                 performanceMode: this.currentSettings.performanceMode,
                 aspectRatio: this.currentSettings.aspectRatio,
                 audioBoost: this.currentSettings.audioBoost,
@@ -2768,44 +3265,35 @@ class VideoEnhancerHUD {
             };
 
             ignoreStorageUpdateUntil = Date.now() + 600;
-            browser.storage.local.set({ siteSettings: this.rawStoredData.siteSettings }).catch(console.error);
+            const siteSettingsSnapshot = this.rawStoredData.siteSettings;
+            scheduleIdleTask(() => {
+                ignoreStorageUpdateUntil = Math.max(ignoreStorageUpdateUntil, Date.now() + 600);
+                browser.storage.local.set({ siteSettings: siteSettingsSnapshot }).catch(console.error);
+            }, 300);
         } else {
             ignoreStorageUpdateUntil = Date.now() + 600;
-            browser.storage.local.set({
+            const globalSnapshot = {
                 enabled: this.currentSettings.enabled,
                 activePreset: this.currentSettings.activePreset,
                 presets: this.currentSettings.presets,
-                presetVersion: '3.6.3'
-            }).catch(console.error);
+                presetVersion: PRESET_VERSION
+            };
+            scheduleIdleTask(() => {
+                ignoreStorageUpdateUntil = Math.max(ignoreStorageUpdateUntil, Date.now() + 600);
+                browser.storage.local.set(globalSnapshot).catch(console.error);
+            }, 300);
         }
 
         this.updateScopeUI();
     }
 
-    resetSiteOverride() {
-        if (!this.hostname || !this.rawStoredData?.siteSettings?.[this.hostname]) return;
-
-        delete this.rawStoredData.siteSettings[this.hostname];
-        ignoreStorageUpdateUntil = Date.now() + 600;
-        browser.storage.local.set({ siteSettings: this.rawStoredData.siteSettings }).catch(console.error);
-
-        // Restore default/resolved settings for this host
-        this.currentSettings = deepClone(resolveSettings(this.rawStoredData, this.hostname));
-        applyFilters(this.currentSettings);
-
-        this.showOSD('SITE OVERRIDE REMOVED');
-        this.updateScopeUI();
-        this.renderPresetButtons();
-        this.updateSlidersUI();
-    }
-
     showOSD(title, sub = '') {
-        if (!this.osd || !this.osdText) return;
-        if (!this.isHudEnabled() || !this.hasEligibleContent()) return;
-        const bounds = this.getContainerBounds();
-        if (!bounds || !bounds.isPlayer) return;
+        if (!this.isFullscreen()) return;
+        if (!this.isHudEnabled() && !this.isOpen) return;
+        if (!this.hasEligibleContent()) return;
 
-        this.mount();
+        this.mount(true);
+        if (!this.osd || !this.osdText) return;
 
         this.osdText.textContent = sub ? `${title} · ${sub}` : title;
         this.osd.classList.add('visible');
@@ -2813,14 +3301,17 @@ class VideoEnhancerHUD {
         clearTimeout(this.osdTimer);
         this.osdTimer = setTimeout(() => {
             this.osd.classList.remove('visible');
+            if (!this.isHudEnabled() && !this.isOpen) {
+                this.unmount();
+            }
         }, 1600);
     }
 
     getVideoPlayerElement() {
         if (isSearchEnginePage()) return null;
 
-        if (document.fullscreenElement) {
-            const fs = document.fullscreenElement;
+        const fs = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement;
+        if (fs) {
             if (fs.nodeName === 'VIDEO' && this.isValidVideoElement(fs)) {
                 return fs;
             }
@@ -2828,9 +3319,10 @@ class VideoEnhancerHUD {
             if (innerVideo && this.isValidVideoElement(innerVideo)) {
                 return fs;
             }
-            if (fs.querySelector('iframe') && findVideoPlayerIframe()) {
+            if (fs.nodeName === 'IFRAME' || fs.querySelector('iframe')) {
                 return fs;
             }
+            return fs;
         }
 
         // 1. YouTube and standard web video player containers - MUST contain a valid video element
@@ -2849,19 +3341,7 @@ class VideoEnhancerHUD {
             }
         }
 
-        // 2. Video player iframes (e.g. streaming anime players, embed players)
-        const iframe = findVideoPlayerIframe();
-        if (iframe) {
-            const rect = iframe.getBoundingClientRect();
-            if (rect.width >= 160 && rect.height >= 90) {
-                const style = window.getComputedStyle(iframe);
-                if (style.display !== 'none' && style.visibility !== 'hidden') {
-                    return iframe;
-                }
-            }
-        }
-
-        // 3. Visible HTML5 video element with valid player dimensions and active playback
+        // 2. Visible HTML5 video element with valid player dimensions and active playback
         const videos = document.querySelectorAll('video');
         for (let i = 0; i < videos.length; i++) {
             const v = videos[i];
@@ -2875,6 +3355,18 @@ class VideoEnhancerHUD {
                     }
                 }
                 return v;
+            }
+        }
+
+        // 3. Video player iframes (e.g. streaming anime players, embed players)
+        const iframe = findVideoPlayerIframe();
+        if (iframe) {
+            const rect = iframe.getBoundingClientRect();
+            if (rect.width >= 160 && rect.height >= 90) {
+                const style = window.getComputedStyle(iframe);
+                if (style.display !== 'none' && style.visibility !== 'hidden') {
+                    return iframe;
+                }
             }
         }
 
@@ -2894,6 +3386,17 @@ class VideoEnhancerHUD {
     }
 
     getContainerBounds() {
+        if (this.isFullscreen() || window.top !== window.self) {
+            return {
+                width: window.innerWidth || 320,
+                height: window.innerHeight || 240,
+                left: 0,
+                top: 0,
+                right: window.innerWidth || 320,
+                bottom: window.innerHeight || 240,
+                isPlayer: true
+            };
+        }
         const player = this.getVideoPlayerElement();
         if (player) {
             const rect = player.getBoundingClientRect();
@@ -2921,7 +3424,8 @@ class VideoEnhancerHUD {
     }
 
     isPlayerInView(bounds) {
-        if (!bounds || !bounds.isPlayer) return false;
+        if (!bounds || !bounds.isPlayer) return true;
+        if (this.isFullscreen() || window.top !== window.self) return true;
         return (
             bounds.bottom > 30 &&
             bounds.top < (window.innerHeight - 30) &&
@@ -2982,18 +3486,21 @@ class VideoEnhancerHUD {
     }
 
     applySavedPosition() {
-        if (this.isDragging) return;
+        if (!this._domBuilt || this.isDragging) return;
         const bounds = this.getContainerBounds();
         const { width: miniWidth, height: miniHeight } = this.getMiniHudDimensions();
 
-        if (!bounds || !bounds.isPlayer || !this.isPlayerInView(bounds)) {
-            if (this.miniHud) this.miniHud.style.visibility = 'hidden';
-            if (this.panel) this.panel.style.visibility = 'hidden';
-            return;
-        } else {
-            if (this.miniHud) this.miniHud.style.visibility = '';
-            if (this.panel) this.panel.style.visibility = '';
+        const playerOutOfView = !this.isPlayerInView(bounds);
+        if (this.miniHud) {
+            this.miniHud.style.visibility = playerOutOfView ? 'hidden' : '';
         }
+        if (this.panel) {
+            // An open tweak panel must stay visible while controls are refreshed.
+            // Reset actions re-run slider UI updates, which reposition the panel;
+            // hiding it there made the HUD disappear after clicking Reset.
+            this.panel.style.visibility = (playerOutOfView && !this.isOpen) ? 'hidden' : '';
+        }
+        if (playerOutOfView && !this.isOpen) return;
 
         const maxAvailableW = Math.max(1, bounds.width - miniWidth);
         const maxAvailableH = Math.max(1, bounds.height - miniHeight);
@@ -3013,9 +3520,9 @@ class VideoEnhancerHUD {
                 miniLeft = clamped.left;
                 miniTop = clamped.top;
             } else {
-                // Default: bottom-right corner of player bounds, clamped within player
-                const targetMiniLeft = bounds.left + bounds.width - miniWidth - 20;
-                const targetMiniTop = bounds.top + bounds.height - miniHeight - 20;
+                // Default: top-left corner of player bounds, clamped within player
+                const targetMiniLeft = bounds.left + 20;
+                const targetMiniTop = bounds.top + 20;
                 const clamped = this.clampWithinBounds(targetMiniLeft, targetMiniTop, miniWidth, miniHeight);
                 miniLeft = clamped.left;
                 miniTop = clamped.top;
@@ -3032,7 +3539,7 @@ class VideoEnhancerHUD {
 
         // Position Tweak Panel (if open)
         if (this.panel && this.isOpen) {
-            const panelWidth = (this.panel.offsetWidth > 0) ? this.panel.offsetWidth : 310;
+            const panelWidth = (this.panel.offsetWidth > 0) ? this.panel.offsetWidth : 336;
             const panelHeight = (this.panel.offsetHeight > 0) ? this.panel.offsetHeight : 440;
 
             // Anchor Tweak Panel directly to where the Mini HUD is located within player
@@ -3061,6 +3568,26 @@ class VideoEnhancerHUD {
         }
     }
 
+    // Keep only the visible panel inside the player after its height changes.
+    // Do not recompute the mini HUD position here: reset actions refresh sliders,
+    // and a full applySavedPosition() could snap the HUD back to its default corner.
+    clampOpenPanel() {
+        if (!this.isOpen || !this.panel) return;
+        const bounds = this.getContainerBounds();
+        const panelWidth = this.panel.offsetWidth || 336;
+        const panelHeight = this.panel.offsetHeight || 440;
+        const parsedLeft = parseFloat(this.panel.style.left);
+        const parsedTop = parseFloat(this.panel.style.top);
+        const targetLeft = Number.isFinite(parsedLeft) ? parsedLeft : bounds.left + 20;
+        const targetTop = Number.isFinite(parsedTop) ? parsedTop : bounds.top + 20;
+        const clamped = this.clampWithinBounds(targetLeft, targetTop, panelWidth, panelHeight);
+
+        this.panel.style.right = 'auto';
+        this.panel.style.bottom = 'auto';
+        this.panel.style.left = `${clamped.left}px`;
+        this.panel.style.top = `${clamped.top}px`;
+    }
+
     saveHudPosition(leftPx, topPx) {
         const bounds = this.getContainerBounds();
         const { width: miniWidth, height: miniHeight } = this.getMiniHudDimensions();
@@ -3075,7 +3602,11 @@ class VideoEnhancerHUD {
 
         if (typeof browser !== 'undefined' && browser.storage?.local) {
             ignoreStorageUpdateUntil = Date.now() + 500;
-            browser.storage.local.set({ hudPosition: this.savedPosition }).catch(() => {});
+            const posSnapshot = this.savedPosition;
+            scheduleIdleTask(() => {
+                ignoreStorageUpdateUntil = Math.max(ignoreStorageUpdateUntil, Date.now() + 500);
+                browser.storage.local.set({ hudPosition: posSnapshot }).catch(() => {});
+            }, 300);
         }
     }
 
@@ -3093,7 +3624,7 @@ class VideoEnhancerHUD {
         if (persist && typeof browser !== 'undefined' && browser.storage?.local) {
             ignoreStorageUpdateUntil = Date.now() + 500;
             browser.storage.local.remove('hudPosition').catch(() => {});
-            this.showOSD('HUD POSITION RESET');
+            this.showOSD('HUD position reset');
         }
     }
 
@@ -3109,19 +3640,22 @@ class VideoEnhancerHUD {
 
     openTweakPanel() {
         if (!this.isHudEnabled() || !this.hasEligibleContent()) return;
-        const bounds = this.getContainerBounds();
-        if (!bounds || !bounds.isPlayer) return;
-        this.mount();
+        this.mount(true);
+
+        // Safety net: the grid must be populated before the panel is shown,
+        // even if settings arrived while the HUD was disabled.
+        this.renderPresetButtons();
 
         this.isOpen = true;
         this.isMiniHovered = false;
         clearTimeout(this.mouseIdleTimer);
 
+        this.panel?.classList.add('open');
+        this.backdrop?.classList.add('open');
+
         // Anchor tweak panel directly where the Mini HUD is located before hiding Mini HUD
         this.applySavedPosition();
 
-        this.panel?.classList.add('open');
-        this.backdrop?.classList.add('open');
         this.miniHud?.classList.add('hidden');
         this.miniHud?.classList.remove('visible');
         if (this.miniHud) this.miniHud.style.display = 'none';
@@ -3161,6 +3695,7 @@ class VideoEnhancerHUD {
 
     syncFromExternal(settings) {
         if (!settings) return;
+
         const prevPreset = this.currentSettings?.activePreset;
         const prevPresetsList = this.currentSettings?.presets ? Object.keys(this.currentSettings.presets).join(',') : '';
 
@@ -3170,12 +3705,21 @@ class VideoEnhancerHUD {
             this.currentSettings = deepClone(settings);
         }
 
-        // If HUD is not mounted or host is not attached to DOM, skip all DOM work!
-        if (!this.isMounted || !this.host.parentElement) {
+        if (settings.themeColor) {
+            if (this.rawStoredData) this.rawStoredData.themeColor = settings.themeColor;
+            this.applyTheme(settings.themeColor);
+        }
+        if (typeof settings.enableHud === 'boolean') {
+            this.setHudEnabled(settings.enableHud);
+            syncIframeHudBridge(Boolean(settings.enableHud));
+        }
+
+        // If HUD is not built/mounted or host is not attached to DOM, skip all DOM work!
+        if (!this._domBuilt || !this.isMounted || !this.host?.parentElement) {
             return;
         }
 
-        if (!this.isHudEnabled()) {
+        if (!this.isHudAllowed()) {
             this.unmount();
             return;
         }
@@ -3197,48 +3741,80 @@ class VideoEnhancerHUD {
             this.enabledToggle.checked = this.currentSettings.enabled ?? true;
         }
 
-        const activeName = (this.currentSettings.presetNames?.[this.currentSettings.activePreset] || this.currentSettings.activePreset || 'BALANCED').toUpperCase();
-        const newMiniStatus = this.currentSettings.enabled ? `HDR · ${activeName}` : 'HDR · OFF';
-        if (this.miniStatus && this.miniStatus.textContent !== newMiniStatus) {
-            this.miniStatus.textContent = newMiniStatus;
-        }
+        this.updateStatusIndicators();
     }
 }
 
 let hudController = null;
+let _cachedResolvedSettings = null;
+let _inFlightLoadPromise = null;
+let _staggerScheduled = false;
+
+function scheduleStaggeredAutoMount() {
+    if (_staggerScheduled || window.top !== window.self) return;
+    if (!hudController?.isHudAllowed() || hudController.isMounted) return;
+    _staggerScheduled = true;
+
+    [250, 600, 1200, 2500, 4000].forEach(delay => {
+        setTimeout(() => {
+            if (hudController && hudController.isHudAllowed() && !hudController.isMounted) {
+                checkAndAutoMount(`stagger-${delay}`);
+            }
+        }, delay);
+    });
+}
 
 function loadAndApplySettings(source = 'unknown') {
-    Promise.all([
+    if (_inFlightLoadPromise && source !== 'storage-change') {
+        return _inFlightLoadPromise;
+    }
+
+    const p = Promise.all([
         browser.storage.local.get(STORAGE_KEYS),
         getHostnameAsync()
     ])
         .then(([data, hostname]) => {
-            if (data?.presetVersion !== '3.6.0' && data?.presetVersion !== '3.6.1' && data?.presetVersion !== '3.6.2' && data?.presetVersion !== '3.6.3') {
-                const upgradedPresets = validateAllPresets(data?.presets, data?.presetVersion);
-                browser.storage.local.set({
-                    presetVersion: '3.6.3',
-                    presets: upgradedPresets
-                }).catch(console.error);
-                if (data) {
-                    data.presetVersion = '3.6.3';
-                    data.presets = upgradedPresets;
-                }
-            } else if (data?.presetVersion !== '3.6.3') {
-                browser.storage.local.set({ presetVersion: '3.6.3' }).catch(console.error);
-                data.presetVersion = '3.6.3';
+            const presetMigration = migratePresetVersion(data);
+            if (presetMigration) {
+                browser.storage.local.set(presetMigration).catch(console.error);
+            }
+            const hudMigration = migrateDefaultHudOff(data);
+            if (hudMigration) {
+                browser.storage.local.set(hudMigration).catch(console.error);
             }
             const resolved = resolveSettings(data, hostname);
+            _cachedResolvedSettings = resolved;
+            syncIframeHudBridge(Boolean(resolved.enableHud));
             applyFilters(resolved);
             if (hudController) {
                 hudController.updateData(data, hostname, resolved);
+                if (resolved.enableHud) {
+                    scheduleStaggeredAutoMount();
+                }
             }
         })
         .catch((error) => {
             console.error('Video Enhancer Load Error:', error);
+        })
+        .finally(() => {
+            if (_inFlightLoadPromise === p) {
+                _inFlightLoadPromise = null;
+            }
         });
+
+    _inFlightLoadPromise = p;
+    return p;
 }
 
-const debouncedLoadSettings = debounce(() => loadAndApplySettings('debounce'), DEBOUNCE_DELAY);
+function reapplyCachedSettings(source = 'reapply') {
+    if (_cachedResolvedSettings) {
+        applyFilters(_cachedResolvedSettings);
+        return;
+    }
+    loadAndApplySettings(source);
+}
+
+const debouncedReapplySettings = debounce(() => reapplyCachedSettings('debounce'), DEBOUNCE_DELAY);
 
 let ignoreStorageUpdateUntil = 0;
 
@@ -3246,8 +3822,13 @@ function initStorageListener() {
     browser.storage.onChanged.addListener((changes, area) => {
         if (Date.now() < ignoreStorageUpdateUntil) return;
         if (area === 'local') {
+            if (changes.themeColor !== undefined) {
+                hudController?.applyTheme(changes.themeColor.newValue);
+            }
             if (changes.enableHud !== undefined) {
-                hudController?.setHudEnabled(changes.enableHud.newValue ?? true);
+                const nextHud = Boolean(changes.enableHud.newValue);
+                hudController?.setHudEnabled(nextHud);
+                syncIframeHudBridge(nextHud);
             }
             if (changes.hudPosition !== undefined) {
                 hudController?.updatePositionFromStorage(changes.hudPosition.newValue);
@@ -3267,8 +3848,9 @@ function initStorageListener() {
 
     browser.runtime.onMessage.addListener((message) => {
         if (message.type === 'VE_MOUSE_ACTIVITY') {
-            if (hudController && typeof hudController.onIframeMouseActivity === 'function') {
-                hudController.onIframeMouseActivity();
+            if (hudController) {
+                hudController._hasIframeMouseActivity = true;
+                hudController.handleMouseMove();
             }
             return;
         }
@@ -3296,12 +3878,14 @@ function initStorageListener() {
         }
         if (message.type === 'SET_HUD_ENABLED') {
             hudController?.setHudEnabled(message.enabled);
+            syncIframeHudBridge(Boolean(message.enabled));
             return;
         }
         if (message.type === 'UPDATE_SETTINGS' && message.settings) {
             if (message.ignoreStorage) {
                 ignoreStorageUpdateUntil = Date.now() + 500;
             }
+            _cachedResolvedSettings = message.settings;
             applyFilters(message.settings);
             if (hudController) {
                 hudController.syncFromExternal(message.settings);
@@ -3313,16 +3897,24 @@ function initStorageListener() {
 function initMutationObserver() {
     let mountDebounceTimer = null;
     const triggerDebouncedMount = () => {
-        if (window.top !== window.self) return;
+        if (window.top !== window.self || !hudController?.isHudAllowed()) return;
         clearTimeout(mountDebounceTimer);
         mountDebounceTimer = setTimeout(() => {
             checkAndAutoMount('mutation');
         }, 60);
     };
 
+    const NON_MEDIA_CONTAINER_TAGS = new Set([
+        'SVG', 'PATH', 'IMG', 'STYLE', 'SCRIPT', 'LINK', 'META',
+        'BR', 'HR', 'INPUT', 'BUTTON', 'CANVAS', 'TEXTAREA', 'SELECT'
+    ]);
+
     const isMediaNode = (node) => {
         if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
-        if (isSearchEnginePage()) return false;
+        const id = node.id;
+        if (id && (id === 'video-enhancer-hud-host' || id === STYLE_ID || id === IMAGE_STYLE_ID || id === ASPECT_STYLE_ID || id === SVG_CONTAINER_ID)) {
+            return false;
+        }
         const tag = node.nodeName;
         if (tag === 'VIDEO') return true;
         if (tag === 'IFRAME') {
@@ -3331,8 +3923,11 @@ function initMutationObserver() {
             if (idAndClass.includes('ad') || idAndClass.includes('banner') || src.includes('doubleclick') || src.includes('googleads') || src.includes('recaptcha')) {
                 return false;
             }
+            const rect = node.getBoundingClientRect();
+            if (rect.width < 240 || rect.height < 140) return false;
             return Boolean(findVideoPlayerIframe());
         }
+        if (NON_MEDIA_CONTAINER_TAGS.has(tag)) return false;
         if (node.firstElementChild) {
             return Boolean(node.querySelector('video'));
         }
@@ -3340,8 +3935,11 @@ function initMutationObserver() {
     };
 
     const observer = new MutationObserver((mutations) => {
+        if (isSearchEnginePage()) return;
+
         let hasRemovedMedia = false;
         let hasAddedMedia = false;
+        const checkRemovedMedia = Boolean(hudController?.isMounted);
 
         for (let i = 0; i < mutations.length; i++) {
             const m = mutations[i];
@@ -3350,19 +3948,23 @@ function initMutationObserver() {
                 const node = removed[j];
                 if (node.nodeType === Node.ELEMENT_NODE) {
                     if (node.id === SVG_CONTAINER_ID) {
-                        debouncedLoadSettings();
+                        if (!_removingFiltersInternally) {
+                            debouncedReapplySettings();
+                        }
                         return;
                     }
-                    if (isMediaNode(node)) {
+                    if (checkRemovedMedia && !hasRemovedMedia && isMediaNode(node)) {
                         hasRemovedMedia = true;
                     }
                 }
             }
-            const added = m.addedNodes;
-            for (let j = 0; j < added.length; j++) {
-                const node = added[j];
-                if (isMediaNode(node)) {
-                    hasAddedMedia = true;
+            if (!hasAddedMedia) {
+                const added = m.addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                    if (isMediaNode(added[j])) {
+                        hasAddedMedia = true;
+                        break;
+                    }
                 }
             }
         }
@@ -3373,7 +3975,7 @@ function initMutationObserver() {
 
         if (hasAddedMedia) {
             _cachedVideoFilter = null;
-            debouncedLoadSettings();
+            debouncedReapplySettings();
             triggerDebouncedMount();
             if (window.top !== window.self) {
                 announceIframeActive();
@@ -3391,30 +3993,17 @@ function initMutationObserver() {
 }
 
 function checkAndAutoMount(trigger = 'poll') {
-    if (!hudController?.isHudEnabled()) return;
-    if (isSearchEnginePage()) {
-        if (hudController.isMounted && !hudController.isOpen) {
-            hudController.unmount();
-        }
-        return;
-    }
+    if (!hudController?.isHudAllowed()) return;
     if (hudController.hasEligibleContent()) {
-        const bounds = hudController.getContainerBounds();
-        if (bounds && bounds.isPlayer && hudController.isPlayerInView(bounds)) {
-            if (!hudController.isMounted) {
-                hudController.mount();
-            }
-            hudController.bindPlayerHoverListeners();
-            return;
+        if (!hudController.isMounted) {
+            hudController.mount();
         }
-    }
-    if (hudController.isMounted && !hudController.isOpen) {
-        hudController.unmount();
+        hudController.bindPlayerHoverListeners();
     }
 }
 
 function init() {
-    if (window.top === window.self && !isSearchEnginePage()) {
+    if (!isSearchEnginePage()) {
         hudController = new VideoEnhancerHUD();
         try {
             window.hudController = hudController;
@@ -3424,14 +4013,15 @@ function init() {
         ['play', 'playing', 'pause', 'ended'].forEach(evt => {
             document.addEventListener(evt, (e) => {
                 if (e.target && e.target.nodeName === 'VIDEO') {
-                    if (hudController) {
-                        if (!hudController.hasEligibleContent()) {
-                            if (hudController.isMounted && !hudController.isOpen) {
-                                hudController.unmount();
-                            }
-                        } else {
-                            checkAndAutoMount('media-' + evt);
+                    if (!hudController || (!hudController.isHudAllowed() && !hudController.isMounted && !hudController.isOpen)) {
+                        return;
+                    }
+                    if (!hudController.hasEligibleContent()) {
+                        if (hudController.isMounted && !hudController.isOpen) {
+                            hudController.unmount();
                         }
+                    } else {
+                        checkAndAutoMount('media-' + evt);
                     }
                 }
             }, { capture: true, passive: true });
@@ -3464,39 +4054,28 @@ function init() {
 
     window.addEventListener('ve-location-change', () => {
         _cachedVideoFilter = null;
-        debouncedLoadSettings();
-        if (window.top === window.self) checkAndAutoMount('ve-location-change');
+        debouncedReapplySettings();
+        if (hudController) checkAndAutoMount('ve-location-change');
     });
 
     window.addEventListener('yt-navigate-finish', () => {
         _cachedVideoFilter = null;
-        debouncedLoadSettings();
-        if (window.top === window.self) checkAndAutoMount('yt-navigate-finish');
+        debouncedReapplySettings();
+        if (hudController) checkAndAutoMount('yt-navigate-finish');
     });
 
+    const onDomOrLoadReady = (stage) => {
+        reapplyCachedSettings(stage);
+        if (hudController) checkAndAutoMount(stage);
+    };
+
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', () => {
-            loadAndApplySettings('DOMContentLoaded');
-            if (window.top === window.self) checkAndAutoMount('DOMContentLoaded');
-        }, { once: true });
+        document.addEventListener('DOMContentLoaded', () => onDomOrLoadReady('DOMContentLoaded'), { once: true });
     } else {
-        setTimeout(() => {
-            loadAndApplySettings('fallback-timeout');
-            if (window.top === window.self) checkAndAutoMount('fallback-timeout');
-        }, 0);
+        setTimeout(() => onDomOrLoadReady('fallback-timeout'), 0);
     }
 
-    window.addEventListener('load', () => {
-        loadAndApplySettings('window-load');
-        if (window.top === window.self) checkAndAutoMount('window-load');
-    }, { once: true });
-
-    // Staggered checks for dynamic single-page applications (YouTube, React, Next.js, video players)
-    if (window.top === window.self) {
-        [250, 600, 1200, 2500, 4000].forEach(delay => {
-            setTimeout(() => checkAndAutoMount(`stagger-${delay}`), delay);
-        });
-    }
+    window.addEventListener('load', () => onDomOrLoadReady('window-load'), { once: true });
 }
 
 init();
