@@ -15,12 +15,12 @@ const WARMTH_MODE = {
 };
 
 const PRESET_DEFAULTS = {
-    anime: { brightness: 100, contrast: 110, saturate: 130, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 16, shadowBoost: 25, highlights: 10, tint: 0, vibrance: 20 },
-    balanced: { brightness: 101, contrast: 107, saturate: 110, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 0, shadowBoost: 14, highlights: 14, tint: 0, vibrance: 12 },
-    vivid: { brightness: 103, contrast: 115, saturate: 122, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 18, shadowBoost: 18, highlights: 24, tint: 0, vibrance: 20 },
-    cinema: { brightness: 100, contrast: 112, saturate: 106, warmth: 7, warmthMode: WARMTH_MODE.CINEMATIC, sharpness: 0, shadowBoost: 18, highlights: 28, tint: -2, vibrance: 8 },
-    gaming: { brightness: 104, contrast: 115, saturate: 116, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 20, shadowBoost: 38, highlights: 20, tint: 0, vibrance: 18 },
-    image: { brightness: 102, contrast: 112, saturate: 114, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 24, shadowBoost: 28, highlights: 25, tint: 0, vibrance: 16 }
+    anime: { brightness: 100, contrast: 110, saturate: 130, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 16, shadowBoost: 25, highlights: 10, gamma: 100, tint: 0, vibrance: 20 },
+    balanced: { brightness: 101, contrast: 107, saturate: 110, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 0, shadowBoost: 14, highlights: 14, gamma: 100, tint: 0, vibrance: 12 },
+    vivid: { brightness: 103, contrast: 115, saturate: 122, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 18, shadowBoost: 18, highlights: 24, gamma: 100, tint: 0, vibrance: 20 },
+    cinema: { brightness: 100, contrast: 112, saturate: 106, warmth: 7, warmthMode: WARMTH_MODE.CINEMATIC, sharpness: 0, shadowBoost: 18, highlights: 28, gamma: 100, tint: -2, vibrance: 8 },
+    gaming: { brightness: 104, contrast: 115, saturate: 116, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 20, shadowBoost: 38, highlights: 20, gamma: 100, tint: 0, vibrance: 18 },
+    image: { brightness: 102, contrast: 112, saturate: 114, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 24, shadowBoost: 28, highlights: 25, gamma: 100, tint: 0, vibrance: 16 }
 };
 
 const DEFAULT_PRESET_NAMES = {
@@ -32,7 +32,7 @@ const DEFAULT_PRESET_NAMES = {
     image: 'Image'
 };
 
-const SLIDER_KEYS = ['brightness', 'contrast', 'saturate', 'warmth', 'sharpness', 'shadowBoost', 'highlights', 'tint', 'vibrance'];
+const SLIDER_KEYS = ['brightness', 'contrast', 'saturate', 'warmth', 'sharpness', 'shadowBoost', 'highlights', 'gamma', 'tint', 'vibrance'];
 const SELECT_KEYS = ['warmthMode'];
 const DEFAULT_ACTIVE_PRESET = 'balanced';
 
@@ -44,6 +44,7 @@ const SLIDER_RANGES = {
     sharpness: { min: 0, max: 100, def: 0 },
     shadowBoost: { min: 0, max: 100, def: 0 },
     highlights: { min: 0, max: 100, def: 0 },
+    gamma: { min: 50, max: 200, def: 100 },
     tint: { min: -30, max: 30, def: 0 },
     vibrance: { min: 0, max: 100, def: 0 }
 };

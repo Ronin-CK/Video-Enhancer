@@ -144,6 +144,15 @@
                         <span class="control-val" id="highlights-value" title="Click to type value">Off</span>
                     </div>
 
+                    <div class="control-row" title="Adjusts midtone brightness curve while keeping black and white anchored">
+                        <label class="control-name" for="gamma"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20Q9 7 21 4"/><path d="M3 20h18"/></svg><span>Gamma</span></label>
+                        <button type="button" class="btn-slider-reset" data-slider="gamma" title="Reset Gamma to default" aria-label="Reset Gamma to default">
+                            <svg viewBox="0 0 24 24" class="ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                        </button>
+                        <input type="range" id="gamma" min="50" max="200" step="5" value="100">
+                        <span class="control-val" id="gamma-value" title="Click to type value">1.00</span>
+                    </div>
+
                     <div class="control-row">
                         <label class="control-name" for="sharpness"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 22 22 22"/></svg><span>Sharpness</span></label>
                         <button type="button" class="btn-slider-reset" data-slider="sharpness" title="Reset Sharpness to default" aria-label="Reset Sharpness to default">
@@ -305,16 +314,20 @@
                     <button type="button" class="theme-swatch" data-color="#e0e0f0" style="--swatch-color: #e0e0f0;" title="Ghost Silver" aria-label="Theme color Ghost Silver"></button>
                 </div>
 
-                <button type="button" class="custom-color-toggle" id="btn-custom-color" aria-expanded="false" aria-controls="custom-color-panel">
-                    <span class="custom-color-left">
-                        <span class="theme-color-dot" id="theme-custom-dot"></span>
-                        <span class="card-title">Custom Color</span>
-                    </span>
-                    <span class="custom-color-right">
-                        <span class="custom-hex-badge" id="theme-hex-label">#FF9800</span>
-                        <svg class="ic custom-chevron" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
-                    </span>
-                </button>
+                <div class="custom-color-row" id="custom-color-row">
+                    <button type="button" class="custom-color-toggle" id="btn-custom-color" aria-expanded="false" aria-controls="custom-color-panel">
+                        <span class="custom-color-left">
+                            <span class="theme-color-dot" id="theme-custom-dot"></span>
+                            <span class="card-title">Custom Color</span>
+                        </span>
+                    </button>
+                    <div class="custom-color-right">
+                        <input type="text" class="custom-hex-input" id="theme-hex-label" value="#FF9800" maxlength="7" spellcheck="false" autocomplete="off" aria-label="Custom accent hex color">
+                        <button type="button" class="custom-chevron-btn" id="btn-custom-color-chevron" tabindex="-1" aria-label="Toggle custom color sliders">
+                            <svg class="ic custom-chevron" viewBox="0 0 24 24" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+                        </button>
+                    </div>
+                </div>
 
                 <div class="custom-color-panel hidden" id="custom-color-panel">
                     <div class="hsl-row">

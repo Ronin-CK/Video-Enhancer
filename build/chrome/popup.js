@@ -478,7 +478,7 @@ function updateSlidersUI() {
             updateValueDisplay(key, value, document.getElementById(`${key}-value`));
             updateSliderFill(slider);
 
-            if (key === 'shadowBoost' || key === 'highlights' || key === 'sharpness') {
+            if (key === 'shadowBoost' || key === 'highlights' || key === 'gamma' || key === 'sharpness') {
                 const row = slider.closest('.control-row');
                 const resetBtn = row?.querySelector('.btn-slider-reset');
                 if (row) {
@@ -521,6 +521,7 @@ function updateValueDisplay(key, value, el) {
     if (!el) return;
     if (key === 'warmth') el.textContent = `${value > 0 ? '+' : ''}${value}°`;
     else if (key === 'tint') el.textContent = value === 0 ? 'Off' : `${value > 0 ? '+' : ''}${value}`;
+    else if (key === 'gamma') el.textContent = (value / 100).toFixed(2);
     else if (key === 'sharpness' || key === 'shadowBoost' || key === 'highlights' || key === 'vibrance') {
         el.textContent = value === 0 ? 'Off' : `${value}%`;
     } else {
@@ -798,23 +799,25 @@ function handleSliderDblClick(e) {
 function makeValueDisplayEditable(labelEl, sliderId) {
     labelEl.addEventListener('click', () => {
         const slider = document.getElementById(sliderId);
-        if (!slider) return;
+        if (!slider || slider.disabled) return;
 
+        const isGamma = sliderId === 'gamma';
         const currentVal = parseInt(slider.value, 10);
         const input = document.createElement('input');
         input.type = 'number';
         input.className = 'control-val-input';
-        input.value = currentVal;
-        input.min = slider.min;
-        input.max = slider.max;
+        input.value = isGamma ? (currentVal / 100).toFixed(2) : currentVal;
+        input.min = isGamma ? (parseInt(slider.min, 10) / 100).toString() : slider.min;
+        input.max = isGamma ? (parseInt(slider.max, 10) / 100).toString() : slider.max;
+        if (isGamma) input.step = '0.05';
 
         labelEl.replaceWith(input);
         input.focus();
         input.select();
 
         const commitValue = () => {
-            let newVal = parseInt(input.value, 10);
-            if (isNaN(newVal)) newVal = currentVal;
+            const raw = parseFloat(input.value);
+            let newVal = Number.isFinite(raw) ? (isGamma ? Math.round(raw * 100) : Math.round(raw)) : currentVal;
             newVal = clamp(newVal, parseInt(slider.min, 10), parseInt(slider.max, 10));
 
             slider.value = newVal;
@@ -836,7 +839,7 @@ function makeValueDisplayEditable(labelEl, sliderId) {
         input.addEventListener('keydown', (ev) => {
             if (ev.key === 'Enter') input.blur();
             if (ev.key === 'Escape') {
-                input.value = currentVal;
+                input.value = isGamma ? (currentVal / 100).toFixed(2) : currentVal;
                 input.blur();
             }
         });
@@ -1060,6 +1063,16 @@ function syncHslSlidersFromHex(hex) {
     if (lVal) lVal.textContent = `${clampedL}%`;
 }
 
+function normalizeHexInput(raw) {
+    if (typeof raw !== 'string') return null;
+    let cleaned = raw.trim().replace(/^#+/, '');
+    if (/^[0-9a-fA-F]{3}$/.test(cleaned)) {
+        cleaned = cleaned.split('').map(c => c + c).join('');
+    }
+    if (!/^[0-9a-fA-F]{6}$/.test(cleaned)) return null;
+    return `#${cleaned.toLowerCase()}`;
+}
+
 function applyThemeColor(color, shouldSave = false, notifyToast = true) {
     if (!color) return;
     state.themeColor = color;
@@ -1081,9 +1094,9 @@ function applyThemeColor(color, shouldSave = false, notifyToast = true) {
         dot.style.background = color;
     }
 
-    const hexLabel = document.getElementById('theme-hex-label');
-    if (hexLabel) {
-        hexLabel.textContent = norm.toUpperCase();
+    const hexInput = document.getElementById('theme-hex-label');
+    if (hexInput && document.activeElement !== hexInput) {
+        hexInput.value = norm.toUpperCase();
     }
 
     document.querySelectorAll('input[type="range"]:not(.hsl-hue-bar)').forEach(updateSliderFill);
@@ -1203,12 +1216,44 @@ function attachEventListeners() {
         });
     });
 
+    const customColorRow = document.getElementById('custom-color-row');
     const customColorBtn = document.getElementById('btn-custom-color');
+    const customChevronBtn = document.getElementById('btn-custom-color-chevron');
     const customColorPanel = document.getElementById('custom-color-panel');
-    if (customColorBtn && customColorPanel) {
-        customColorBtn.addEventListener('click', () => {
-            const isHidden = customColorPanel.classList.toggle('hidden');
-            customColorBtn.setAttribute('aria-expanded', String(!isHidden));
+    const toggleCustomColorPanel = () => {
+        if (!customColorPanel || !customColorBtn) return;
+        const isHidden = customColorPanel.classList.toggle('hidden');
+        customColorBtn.setAttribute('aria-expanded', String(!isHidden));
+        customColorRow?.classList.toggle('is-expanded', !isHidden);
+    };
+    customColorBtn?.addEventListener('click', toggleCustomColorPanel);
+    customChevronBtn?.addEventListener('click', toggleCustomColorPanel);
+
+    const hexInput = document.getElementById('theme-hex-label');
+    if (hexInput) {
+        hexInput.addEventListener('focus', () => hexInput.select());
+        hexInput.addEventListener('input', () => {
+            const parsed = normalizeHexInput(hexInput.value);
+            if (parsed) {
+                applyThemeColor(parsed, true, false);
+            }
+        });
+        hexInput.addEventListener('change', () => {
+            const parsed = normalizeHexInput(hexInput.value);
+            if (parsed) {
+                hexInput.value = parsed.toUpperCase();
+                applyThemeColor(parsed, true, true);
+            } else {
+                hexInput.value = (state.themeColor || '#ff9800').toUpperCase();
+            }
+        });
+        hexInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                hexInput.blur();
+            } else if (e.key === 'Escape') {
+                hexInput.value = (state.themeColor || '#ff9800').toUpperCase();
+                hexInput.blur();
+            }
         });
     }
 

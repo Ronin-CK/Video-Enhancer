@@ -18,6 +18,7 @@ const state = {
     currentWarmthMode: null,
     currentShadowBoost: null,
     currentHighlights: null,
+    currentGamma: null,
     currentTint: null,
     currentVibrance: null,
     currentPerformanceMode: false
@@ -92,7 +93,7 @@ function ensureSVGContainer() {
     return container;
 }
 
-function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIMPLE, shadowBoost = 0, highlights = 0, tint = 0, vibrance = 0, performanceMode = false) {
+function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIMPLE, shadowBoost = 0, highlights = 0, tint = 0, vibrance = 0, performanceMode = false, gamma = 100) {
     if (performanceMode) {
         document.getElementById(SVG_CONTAINER_ID)?.remove();
         _svgElements = null;
@@ -101,6 +102,7 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
         state.currentWarmthMode = null;
         state.currentShadowBoost = 0;
         state.currentHighlights = 0;
+        state.currentGamma = 100;
         state.currentTint = 0;
         state.currentVibrance = 0;
         state.currentPerformanceMode = true;
@@ -112,6 +114,7 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
     const normTint = clamp(tint, -100, 100);
     const normShadowBoost = clamp(Math.round(shadowBoost), 0, 100);
     const normHighlights = clamp(Math.round(highlights), 0, 100);
+    const normGamma = clamp(Math.round(gamma), 50, 200);
     const normVibrance = clamp(Math.round(vibrance), 0, 100);
     const normMode = warmthMode === "cinematic" ? "cinematic" : "simple";
 
@@ -123,6 +126,7 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
         normMode === state.currentWarmthMode &&
         normShadowBoost === state.currentShadowBoost &&
         normHighlights === state.currentHighlights &&
+        normGamma === state.currentGamma &&
         normVibrance === state.currentVibrance &&
         state.currentPerformanceMode === false
     ) {
@@ -134,13 +138,13 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
 
     const { filterEl, toneR, toneG, toneB, vMat } = _svgElements;
 
-    // 1. Single-Pass Unified Tone Curve: Combines HDR Shadow Boost & Filmic Highlight Rolloff into a single 1D GPU lookup
+    // 1. Single-Pass Unified Tone Curve: Combines Gamma, HDR Shadow Boost & Filmic Highlight Rolloff into a single 1D GPU lookup
     // Lifts low shadows (RGB 5..60) while preserving true black at 0 and cleanly rolling off peaks at 1.0
     if (
-        (normShadowBoost !== state.currentShadowBoost || normHighlights !== state.currentHighlights) &&
+        (normShadowBoost !== state.currentShadowBoost || normHighlights !== state.currentHighlights || normGamma !== state.currentGamma) &&
         toneR
     ) {
-        if (normShadowBoost <= 0 && normHighlights <= 0) {
+        if (normShadowBoost <= 0 && normHighlights <= 0 && normGamma === 100) {
             for (const el of [toneR, toneG, toneB]) {
                 if (el) {
                     el.setAttribute("type", "identity");
@@ -150,12 +154,13 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
         } else {
             const sbStr = normShadowBoost / 100;
             const hlStr = normHighlights / 100;
+            const gammaExp = 100 / normGamma;
             const knee = 0.18;
             const tablePoints = [];
 
             for (let i = 0; i <= 32; i++) {
                 const x = i / 32.0;
-                let y = x;
+                let y = normGamma !== 100 ? Math.pow(x, gammaExp) : x;
 
                 // Shadow lift: smooth bell-curve peaking in deep shadows, 0 at pure black & white
                 if (sbStr > 0 && x > 0.0 && x < 1.0) {
@@ -265,6 +270,7 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
     state.currentWarmthMode = normMode;
     state.currentShadowBoost = normShadowBoost;
     state.currentHighlights = normHighlights;
+    state.currentGamma = normGamma;
     state.currentVibrance = normVibrance;
     state.currentPerformanceMode = false;
 
@@ -279,6 +285,7 @@ function buildFilterString(values, performanceMode = false) {
     const sharpness = parseInt(values.sharpness ?? 0, 10);
     const shadowBoost = getNumericValue(values.shadowBoost, 0);
     const highlights = getNumericValue(values.highlights, 0);
+    const gamma = getNumericValue(values.gamma, 100);
 
     // In performanceMode (where SVG vibrance matrix is disabled), provide a lightweight CSS saturation boost fallback
     const effectiveSaturate = performanceMode ? saturate + (vibrance * 0.30) : saturate;
@@ -288,11 +295,12 @@ function buildFilterString(values, performanceMode = false) {
 
     const filters = [];
 
-    // Unified single-pass SVG filter: only inject when detail, color, or shadow features are active
+    // Unified single-pass SVG filter: only inject when detail, color, or tone curve features are active
     const needsSvg = !performanceMode && (
         shadowBoost > 0.5 ||
         sharpness > 0 ||
         highlights > 0.5 ||
+        Math.abs(gamma - 100) >= 1 ||
         vibrance > 0.5
     );
     if (needsSvg) {
@@ -906,13 +914,14 @@ function applyFilters(data) {
         const warmthMode = validated.warmthMode || 'simple';
         const shadowBoost = getNumericValue(validated.shadowBoost, 0);
         const highlights = getNumericValue(validated.highlights, 0);
+        const gamma = getNumericValue(validated.gamma, 100);
         const vibrance = getNumericValue(validated.vibrance, 0);
         const performanceMode = data.performanceMode ?? false;
         const enableImages = data.enableImages ?? false;
 
         const hasSvgTarget = Boolean(document.querySelector('video, .html5-main-video')) || Boolean(enableImages);
         const svgResult = (hasSvgTarget || (performanceMode && document.getElementById(SVG_CONTAINER_ID)))
-            ? updateSVGFiltersInPlace(sharpness, warmth, warmthMode, shadowBoost, highlights, tint, vibrance, performanceMode)
+            ? updateSVGFiltersInPlace(sharpness, warmth, warmthMode, shadowBoost, highlights, tint, vibrance, performanceMode, gamma)
             : { changed: false };
         const filterValue = buildFilterString(validated, performanceMode);
         const iframeFilterValue = performanceMode ? filterValue : buildFilterString(validated, true);
@@ -1071,6 +1080,12 @@ class VideoEnhancerHUD {
         this.isMounted = false;
         this.osdTimer = null;
         this.mouseIdleTimer = null;
+        this._hostHideTimer = null;
+        this._miniVisible = false;
+        this._osdVisible = false;
+        this._raisedOver = null;
+        this._lastPointerX = null;
+        this._lastPointerY = null;
         this.isMiniHovered = false;
         this._lastIframeMouseTime = 0;
 
@@ -1083,6 +1098,14 @@ class VideoEnhancerHUD {
         this.handleMouseMove = (e) => {
             if (this.isDragging) return;
             if (!this.isHudAllowed() && !this.isOpen) return;
+
+            if (e && typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+                if (e.clientX === this._lastPointerX && e.clientY === this._lastPointerY) {
+                    return;
+                }
+                this._lastPointerX = e.clientX;
+                this._lastPointerY = e.clientY;
+            }
 
             if (!this.hasEligibleContent()) {
                 if (this.isMounted) {
@@ -1106,7 +1129,7 @@ class VideoEnhancerHUD {
                     e.clientY <= (bounds.bottom + buffer)
                 );
                 let isOverMini = Boolean(this.isMiniHovered);
-                if (!isOverMini && this.miniHud) {
+                if (!isOverMini && this.miniHud && this._miniVisible) {
                     const mRect = this.miniHud.getBoundingClientRect();
                     if (e.clientX >= (mRect.left - 5) && e.clientX <= (mRect.right + 5) &&
                         e.clientY >= (mRect.top - 5) && e.clientY <= (mRect.bottom + 5)) {
@@ -1122,20 +1145,10 @@ class VideoEnhancerHUD {
                 this.mount();
             }
 
-            this.applySavedPosition();
             this.bindPlayerHoverListeners();
-
-            if (this.miniHud) {
-                this.miniHud.style.display = '';
-                this.miniHud.classList.remove('hidden');
-                this.miniHud.classList.add('visible');
+            if (!this.isOpen) {
+                this._showMiniHud();
             }
-            clearTimeout(this.mouseIdleTimer);
-            this.mouseIdleTimer = setTimeout(() => {
-                if (!this.isOpen && !this.isMiniHovered) {
-                    this.miniHud?.classList.remove('visible');
-                }
-            }, HUD_IDLE_TIMEOUT);
         };
 
         this.bindShortcutListener();
@@ -1213,19 +1226,30 @@ class VideoEnhancerHUD {
                 --subtle-text: #9292a4;
                 --warning-color: #ff9800;
                 --danger-color: #ff4757;
-                position: absolute;
+                position: fixed;
                 top: 0;
                 left: 0;
-                width: 100%;
-                height: 100%;
+                width: 0;
+                height: 0;
+                margin: 0;
+                padding: 0;
+                border: 0;
+                background: transparent;
                 pointer-events: none;
-                cursor: default;
                 z-index: 2147483647;
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+                font-family: sans-serif;
                 font-size: 12px;
                 color: var(--text-color);
                 box-sizing: border-box;
-                overflow: hidden;
+                overflow: visible;
+                -webkit-font-smoothing: antialiased;
+            }
+            .ve-hud-wrapper {
+                font-family: sans-serif;
+                font-size: 12px;
+                line-height: normal;
+                text-align: left;
+                color: var(--text-color);
                 -webkit-font-smoothing: antialiased;
             }
             * {
@@ -1290,7 +1314,7 @@ class VideoEnhancerHUD {
 
             /* OSD Pill */
             .ve-osd-pill {
-                position: absolute;
+                position: fixed;
                 top: 28px;
                 left: 50%;
                 transform: translateX(-50%) translateY(-12px);
@@ -1306,12 +1330,14 @@ class VideoEnhancerHUD {
                 transition: opacity 0.2s ease, transform 0.2s ease;
                 z-index: 2147483647;
                 white-space: nowrap;
-                display: flex;
+                display: none;
                 align-items: center;
                 gap: 8px;
                 box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+                contain: layout style;
             }
             .ve-osd-pill.visible {
+                display: flex;
                 opacity: 1;
                 transform: translateX(-50%) translateY(0);
             }
@@ -1331,7 +1357,7 @@ class VideoEnhancerHUD {
 
             /* Mini HUD */
             .ve-mini-hud {
-                position: absolute;
+                position: fixed;
                 top: 18px;
                 left: 18px;
                 right: auto;
@@ -1403,30 +1429,14 @@ class VideoEnhancerHUD {
                 border-color: var(--accent-color);
             }
 
-            /* Outside Click Dismissal Backdrop */
-            .ve-backdrop {
-                position: fixed;
-                top: 0;
-                left: 0;
-                width: 100vw;
-                height: 100vh;
-                background: transparent;
-                display: none;
-                pointer-events: auto;
-                z-index: 2147483640;
-            }
-            .ve-backdrop.open {
-                display: block;
-            }
-
             /* Tweak Panel (mirrors main popup shell) */
             .ve-tweak-panel {
-                position: absolute;
+                position: fixed;
                 top: 18px;
                 left: 18px;
                 width: 336px;
-                max-width: calc(100% - 24px);
-                max-height: calc(100% - 36px);
+                max-width: calc(100vw - 24px);
+                max-height: calc(100vh - 36px);
                 background: var(--bg-color);
                 border: 1px solid var(--border-color);
                 border-radius: 16px;
@@ -1437,10 +1447,14 @@ class VideoEnhancerHUD {
                 overflow-y: auto;
                 overflow-x: hidden;
                 pointer-events: auto;
+                cursor: default;
                 z-index: 2147483647;
                 scrollbar-width: thin;
                 scrollbar-color: var(--border-color) transparent;
                 contain: layout style;
+            }
+            .ve-tweak-panel:focus {
+                outline: none;
             }
             .ve-tweak-panel.open {
                 display: flex;
@@ -1994,9 +2008,6 @@ class VideoEnhancerHUD {
                 </button>
             </div>
 
-            <!-- Backdrop for outside click dismissal -->
-            <div id="ve-backdrop" class="ve-backdrop"></div>
-
             <!-- Quick Tweak Panel -->
             <div id="ve-tweak-panel" class="ve-tweak-panel" role="dialog" aria-label="Video Enhancer Quick Tweak">
                 <div class="ve-header" id="ve-header" title="Drag to reposition panel • Double-click to reset">
@@ -2099,6 +2110,15 @@ class VideoEnhancerHUD {
                             <span class="ve-control-val" id="ve-val-highlights" title="Click to type value">Off</span>
                         </div>
 
+                        <div class="ve-control-row" title="Adjusts midtone brightness curve while keeping black and white anchored">
+                            <label class="ve-control-name" for="ve-slider-gamma"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 20Q9 7 21 4"/><path d="M3 20h18"/></svg><span>Gamma</span></label>
+                            <button type="button" class="ve-btn-slider-reset" data-slider="gamma" title="Reset Gamma to default" aria-label="Reset Gamma to default">
+                                <svg viewBox="0 0 24 24" class="ve-ic-reset" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                            </button>
+                            <input type="range" class="ve-range" id="ve-slider-gamma" min="50" max="200" step="5" value="100">
+                            <span class="ve-control-val" id="ve-val-gamma" title="Click to type value">1.00</span>
+                        </div>
+
                         <div class="ve-control-row">
                             <label class="ve-control-name" for="ve-slider-sharpness"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 2 22 22 22"/></svg><span>Sharpness</span></label>
                             <button type="button" class="ve-btn-slider-reset" data-slider="sharpness" title="Reset Sharpness to default" aria-label="Reset Sharpness to default">
@@ -2149,7 +2169,6 @@ class VideoEnhancerHUD {
         this.miniHud = this.shadow.getElementById('ve-mini-hud');
         this.miniStatus = this.shadow.getElementById('ve-mini-status');
         this.panel = this.shadow.getElementById('ve-tweak-panel');
-        this.backdrop = this.shadow.getElementById('ve-backdrop');
         this.scopeBar = this.shadow.getElementById('ve-scope-bar');
         this.scopeLabel = this.shadow.getElementById('ve-scope-label');
         this.enabledToggle = this.shadow.getElementById('ve-toggle-enabled');
@@ -2226,7 +2245,7 @@ class VideoEnhancerHUD {
         });
 
         // Sliders & Click-to-Type Readouts
-        const sliderKeys = ['brightness', 'contrast', 'saturate', 'vibrance', 'shadowBoost', 'highlights', 'sharpness', 'warmth', 'tint'];
+        const sliderKeys = ['brightness', 'contrast', 'saturate', 'vibrance', 'shadowBoost', 'highlights', 'gamma', 'sharpness', 'warmth', 'tint'];
         sliderKeys.forEach((key) => {
             const slider = this.shadow.getElementById(`ve-slider-${key}`);
             const labelEl = this.shadow.getElementById(`ve-val-${key}`);
@@ -2285,16 +2304,15 @@ class VideoEnhancerHUD {
             });
         });
 
-        // Stop keyboard/mouse/pointer/touch propagation inside panel, mini HUD, and host
-        // This prevents YouTube from intercepting slider drag as a long-press (which triggers 2x speed)
-        // or player hotkeys (Space, K, J, L, Arrow keys) while adjusting sliders
+        // Stop click/drag/keyboard/wheel propagation inside panel and mini HUD so YouTube
+        // won't treat slider drags as long-press 2x speed or player hotkeys.
+        // Leave mousemove/pointermove/pointerover/pointerout bubbling so site cursor timers stay alive.
         const ISOLATED_EVENTS = [
-            'pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'pointerover', 'pointerout',
-            'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'contextmenu', 'auxclick',
+            'pointerdown', 'pointerup', 'pointercancel',
+            'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu', 'auxclick',
             'touchstart', 'touchmove', 'touchend', 'touchcancel',
             'keydown', 'keyup', 'keypress', 'wheel'
         ];
-        const HOST_PASSTHROUGH_EVENTS = new Set(['mousemove', 'pointermove', 'pointerover', 'pointerout']);
 
         ISOLATED_EVENTS.forEach(evt => {
             this.panel?.addEventListener(evt, (e) => {
@@ -2309,23 +2327,19 @@ class VideoEnhancerHUD {
             this.miniHud?.addEventListener(evt, (e) => {
                 e.stopPropagation();
             });
-            if (!HOST_PASSTHROUGH_EVENTS.has(evt)) {
-                this.host.addEventListener(evt, (e) => {
-                    e.stopPropagation();
-                });
-            }
         });
 
         // Draggable panel by its header
         const header = this.shadow.getElementById('ve-header');
         let isPanelDragging = false;
+        let activePanelPointerId = null;
         let panelGrabOffsetX = 0;
         let panelGrabOffsetY = 0;
         let hasPanelDragged = false;
 
         if (header && this.panel) {
             const onPanelPointerMove = (e) => {
-                if (!isPanelDragging) return;
+                if (!isPanelDragging || (activePanelPointerId !== null && e.pointerId !== activePanelPointerId)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 hasPanelDragged = true;
@@ -2345,20 +2359,26 @@ class VideoEnhancerHUD {
             };
 
             const stopPanelDrag = (e) => {
+                if (isPanelDragging && activePanelPointerId !== null && e && typeof e.pointerId === 'number' && e.pointerId !== activePanelPointerId) {
+                    return;
+                }
                 window.removeEventListener('pointermove', onPanelPointerMove, { capture: true });
                 window.removeEventListener('pointerup', stopPanelDrag, { capture: true });
                 window.removeEventListener('pointercancel', stopPanelDrag, { capture: true });
+                header.removeEventListener('lostpointercapture', stopPanelDrag);
 
                 if (isPanelDragging) {
-                    if (e) {
+                    if (e && e.type !== 'lostpointercapture') {
                         e.preventDefault();
                         e.stopPropagation();
                     }
+                    const releaseId = activePanelPointerId;
+                    activePanelPointerId = null;
                     isPanelDragging = false;
                     this.isDragging = false;
                     header.classList.remove('dragging');
                     try {
-                        if (e?.pointerId) header.releasePointerCapture(e.pointerId);
+                        if (releaseId !== null) header.releasePointerCapture(releaseId);
                     } catch (_) {}
 
                     if (hasPanelDragged) {
@@ -2399,13 +2419,14 @@ class VideoEnhancerHUD {
 
             header.addEventListener('pointerdown', (e) => {
                 if (e.target.closest('.ve-toggle') || e.target.closest('.ve-close-btn')) return;
-                if (e.button !== 0) return;
+                if (e.button !== 0 || isPanelDragging) return;
 
                 e.preventDefault();
                 e.stopPropagation();
 
                 this.isDragging = true;
                 isPanelDragging = true;
+                activePanelPointerId = e.pointerId;
                 hasPanelDragged = false;
                 header.classList.add('dragging');
                 try {
@@ -2419,6 +2440,7 @@ class VideoEnhancerHUD {
                 window.addEventListener('pointermove', onPanelPointerMove, { capture: true });
                 window.addEventListener('pointerup', stopPanelDrag, { capture: true });
                 window.addEventListener('pointercancel', stopPanelDrag, { capture: true });
+                header.addEventListener('lostpointercapture', stopPanelDrag);
             });
 
             header.addEventListener('dblclick', (e) => {
@@ -2430,13 +2452,14 @@ class VideoEnhancerHUD {
 
         // Draggable Mini HUD ("tweak bar")
         let isMiniDragging = false;
+        let activeMiniPointerId = null;
         let miniGrabOffsetX = 0;
         let miniGrabOffsetY = 0;
         let hasMiniDragged = false;
 
         if (this.miniHud) {
             const onMiniPointerMove = (e) => {
-                if (!isMiniDragging) return;
+                if (!isMiniDragging || (activeMiniPointerId !== null && e.pointerId !== activeMiniPointerId)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 hasMiniDragged = true;
@@ -2456,20 +2479,26 @@ class VideoEnhancerHUD {
             };
 
             const stopMiniDrag = (e) => {
+                if (isMiniDragging && activeMiniPointerId !== null && e && typeof e.pointerId === 'number' && e.pointerId !== activeMiniPointerId) {
+                    return;
+                }
                 window.removeEventListener('pointermove', onMiniPointerMove, { capture: true });
                 window.removeEventListener('pointerup', stopMiniDrag, { capture: true });
                 window.removeEventListener('pointercancel', stopMiniDrag, { capture: true });
+                this.miniHud.removeEventListener('lostpointercapture', stopMiniDrag);
 
                 if (isMiniDragging) {
-                    if (e) {
+                    if (e && e.type !== 'lostpointercapture') {
                         e.preventDefault();
                         e.stopPropagation();
                     }
+                    const releaseId = activeMiniPointerId;
+                    activeMiniPointerId = null;
                     isMiniDragging = false;
                     this.isDragging = false;
                     this.miniHud.classList.remove('dragging');
                     try {
-                        if (e?.pointerId) this.miniHud.releasePointerCapture(e.pointerId);
+                        if (releaseId !== null) this.miniHud.releasePointerCapture(releaseId);
                     } catch (_) {}
 
                     if (hasMiniDragged) {
@@ -2484,13 +2513,14 @@ class VideoEnhancerHUD {
 
             this.miniHud.addEventListener('pointerdown', (e) => {
                 if (e.target.closest('#ve-btn-open-hud')) return;
-                if (e.button !== 0) return;
+                if (e.button !== 0 || isMiniDragging) return;
 
                 e.preventDefault();
                 e.stopPropagation();
 
                 this.isDragging = true;
                 isMiniDragging = true;
+                activeMiniPointerId = e.pointerId;
                 hasMiniDragged = false;
                 this.miniHud.classList.add('dragging');
                 try {
@@ -2504,6 +2534,7 @@ class VideoEnhancerHUD {
                 window.addEventListener('pointermove', onMiniPointerMove, { capture: true });
                 window.addEventListener('pointerup', stopMiniDrag, { capture: true });
                 window.addEventListener('pointercancel', stopMiniDrag, { capture: true });
+                this.miniHud.addEventListener('lostpointercapture', stopMiniDrag);
             });
 
             this.miniHud.addEventListener('dblclick', (e) => {
@@ -2515,18 +2546,16 @@ class VideoEnhancerHUD {
             this.miniHud.addEventListener('pointerenter', () => {
                 if (this.isOpen) return;
                 this.isMiniHovered = true;
-                clearTimeout(this.mouseIdleTimer);
-                this.miniHud.classList.remove('hidden');
-                this.miniHud.classList.add('visible');
+                this._showMiniHud();
             });
 
             this.miniHud.addEventListener('pointerleave', () => {
                 this.isMiniHovered = false;
-                if (this.isOpen) return;
+                if (this.isOpen || this.isDragging) return;
                 clearTimeout(this.mouseIdleTimer);
                 this.mouseIdleTimer = setTimeout(() => {
-                    if (!this.isOpen && !this.isMiniHovered) {
-                        this.miniHud?.classList.remove('visible');
+                    if (!this.isOpen && !this.isMiniHovered && !this.isDragging) {
+                        this._hideMiniHud();
                     }
                 }, HUD_IDLE_TIMEOUT);
             });
@@ -2534,9 +2563,7 @@ class VideoEnhancerHUD {
             this.miniHud.addEventListener('pointermove', () => {
                 if (this.isOpen) return;
                 this.isMiniHovered = true;
-                clearTimeout(this.mouseIdleTimer);
-                this.miniHud.classList.remove('hidden');
-                this.miniHud.classList.add('visible');
+                this._showMiniHud();
             });
         }
 
@@ -2544,17 +2571,7 @@ class VideoEnhancerHUD {
             clearTimeout(this.mouseIdleTimer);
         });
 
-        // Close tweak panel when clicking on the backdrop
-        const handleBackdropDismiss = (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            this.closeTweakPanel();
-        };
-        this.backdrop?.addEventListener('pointerdown', handleBackdropDismiss);
-        this.backdrop?.addEventListener('mousedown', handleBackdropDismiss);
-        this.backdrop?.addEventListener('click', handleBackdropDismiss);
-
-        // Close tweak panel automatically when clicking outside
+        // Close tweak panel automatically when clicking outside (no fullscreen backdrop needed)
         const handleOutsideDismiss = (e) => {
             if (!this.isOpen) return;
             if (e.button !== 0) return;
@@ -2572,7 +2589,6 @@ class VideoEnhancerHUD {
             }
         };
         this.panel?.addEventListener('keydown', handleEscapeDismiss);
-        this.backdrop?.addEventListener('keydown', handleEscapeDismiss);
 
         const captureOpts = { capture: true, passive: true };
         window.addEventListener('mousemove', this.handleMouseMove, captureOpts);
@@ -2778,16 +2794,103 @@ class VideoEnhancerHUD {
         }
     }
 
-    flashMiniHud() {
+    _layerOf(target) {
+        if (!target) return null;
+        const fs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (fs && fs.nodeName !== 'VIDEO' && (fs === target || fs.contains(target))) return fs;
+        for (let n = target, i = 0; n && i < 64; n = n.parentElement, i += 1) {
+            try {
+                if ((n.localName === 'dialog' && n.matches(':modal')) || n.matches(':popover-open')) return n;
+            } catch (_) {
+                // Browser without :modal / :popover-open support
+            }
+        }
+        return null;
+    }
+
+    _raisePopover(layer) {
+        if (!this.host || !layer || typeof this.host.showPopover !== 'function') return;
+        try {
+            const isOpenPopover = this.host.matches(':popover-open');
+            if (isOpenPopover && this._raisedOver === layer) return;
+            if (!this.host.hasAttribute('popover')) {
+                this.host.setAttribute('popover', 'manual');
+            }
+            if (isOpenPopover) this.host.hidePopover();
+            this.host.showPopover();
+            this._raisedOver = layer;
+        } catch (_) {
+            // Leave host mounted normally if popover cannot be shown
+        }
+    }
+
+    _lowerPopover() {
+        this._raisedOver = null;
+        if (!this.host || typeof this.host.hidePopover !== 'function' || !this.host.hasAttribute('popover')) return;
+        try {
+            if (this.host.matches(':popover-open')) this.host.hidePopover();
+        } catch (_) {}
+        this.host.removeAttribute('popover');
+    }
+
+    syncHostVisibility() {
+        if (!this._domBuilt || !this.host) return;
+        const shouldShow = Boolean(this.isOpen || this._miniVisible || this._osdVisible || this.isDragging);
+        if (shouldShow && this.host.parentElement) {
+            clearTimeout(this._hostHideTimer);
+            this.host.style.setProperty('display', 'block', 'important');
+            const layer = this._layerOf(this.host.parentElement);
+            if (layer) {
+                this._raisePopover(layer);
+            } else {
+                this._lowerPopover();
+            }
+        } else {
+            this._lowerPopover();
+            this.host.style.setProperty('display', 'none', 'important');
+        }
+    }
+
+    _showMiniHud() {
         if (!this._domBuilt || !this.isMounted || !this.isHudAllowed() || this.isOpen) return;
-        this.miniHud?.classList.remove('hidden');
+        const wasVisible = this._miniVisible;
+        this._miniVisible = true;
+        clearTimeout(this._hostHideTimer);
+        if (this.miniHud) {
+            this.miniHud.style.display = '';
+            this.miniHud.classList.remove('hidden');
+        }
+        this.syncHostVisibility();
+        if (!wasVisible) {
+            this.applySavedPosition();
+        }
         this.miniHud?.classList.add('visible');
         clearTimeout(this.mouseIdleTimer);
         this.mouseIdleTimer = setTimeout(() => {
-            if (!this.isOpen && !this.isMiniHovered) {
-                this.miniHud?.classList.remove('visible');
+            if (!this.isOpen && !this.isMiniHovered && !this.isDragging) {
+                this._hideMiniHud();
             }
         }, HUD_IDLE_TIMEOUT);
+    }
+
+    _hideMiniHud(immediate = false) {
+        if (this.isOpen || this.isDragging) return;
+        this._miniVisible = false;
+        this.miniHud?.classList.remove('visible');
+        clearTimeout(this._hostHideTimer);
+        if (immediate) {
+            this.syncHostVisibility();
+        } else {
+            this._hostHideTimer = setTimeout(() => {
+                if (!this._miniVisible && !this.isOpen && !this.isMiniHovered && !this.isDragging) {
+                    this.syncHostVisibility();
+                }
+            }, 220);
+        }
+    }
+
+    flashMiniHud() {
+        this._showMiniHud();
     }
 
     mount(forceForOsd = false) {
@@ -2809,30 +2912,46 @@ class VideoEnhancerHUD {
         this.ensureBuilt();
 
         if (this.host.parentElement !== target) {
+            this._lowerPopover();
             target.appendChild(this.host);
         }
 
-        this.host.style.display = 'block';
-        this.host.style.position = 'fixed';
-        this.host.style.top = '0px';
-        this.host.style.left = '0px';
-        this.host.style.width = '100vw';
-        this.host.style.height = '100vh';
-        this.host.style.zIndex = '2147483647';
-        this.host.style.pointerEvents = 'none';
+        // Shrink-wrap host to 0x0 so it never forms a full-viewport fixed layer over video/cursor planes
+        const hostStyles = {
+            all: 'initial',
+            position: 'fixed',
+            top: '0px',
+            left: '0px',
+            width: '0px',
+            height: '0px',
+            margin: '0px',
+            padding: '0px',
+            border: '0px',
+            background: 'transparent',
+            overflow: 'visible',
+            'z-index': '2147483647',
+            'pointer-events': 'none',
+            opacity: '1',
+            visibility: 'visible'
+        };
+        for (const [prop, val] of Object.entries(hostStyles)) {
+            this.host.style.setProperty(prop, val, 'important');
+        }
 
         if (!this.isOpen) {
             this.panel?.classList.remove('open');
-            this.backdrop?.classList.remove('open');
         }
 
         if (!this.isHudAllowed()) {
+            this._miniVisible = false;
             this.miniHud?.classList.remove('visible');
             this.miniHud?.classList.add('hidden');
             if (this.miniHud) this.miniHud.style.display = 'none';
-        } else {
+        } else if (!this.isOpen) {
             if (this.miniHud) this.miniHud.style.display = '';
         }
+
+        this.syncHostVisibility();
 
         this.isMounted = true;
         this.applySavedPosition();
@@ -2845,7 +2964,9 @@ class VideoEnhancerHUD {
                 this._playerResizeObserver.disconnect();
             }
             this._playerResizeObserver = new ResizeObserver(() => {
-                this.applySavedPosition();
+                if (this._miniVisible || this.isOpen) {
+                    this.applySavedPosition();
+                }
             });
             this._playerResizeObserver.observe(playerEl);
             this._observedPlayer = playerEl;
@@ -2863,11 +2984,11 @@ class VideoEnhancerHUD {
             });
             ['pointerleave', 'mouseleave'].forEach(evt => {
                 el.addEventListener(evt, () => {
-                    if (this.isOpen || this.isMiniHovered) return;
+                    if (this.isOpen || this.isMiniHovered || this.isDragging) return;
                     clearTimeout(this.mouseIdleTimer);
                     this.mouseIdleTimer = setTimeout(() => {
-                        if (!this.isOpen && !this.isMiniHovered) {
-                            this.miniHud?.classList.remove('visible');
+                        if (!this.isOpen && !this.isMiniHovered && !this.isDragging) {
+                            this._hideMiniHud();
                         }
                     }, 800);
                 }, { passive: true });
@@ -2906,8 +3027,15 @@ class VideoEnhancerHUD {
     unmount() {
         this.isMounted = false;
         this.isOpen = false;
+        this.isMiniHovered = false;
+        this.isDragging = false;
+        this._miniVisible = false;
+        this._osdVisible = false;
+        this._lastPointerX = null;
+        this._lastPointerY = null;
         clearTimeout(this.osdTimer);
         clearTimeout(this.mouseIdleTimer);
+        clearTimeout(this._hostHideTimer);
 
         if (this._playerResizeObserver) {
             this._playerResizeObserver.disconnect();
@@ -2918,9 +3046,10 @@ class VideoEnhancerHUD {
         if (!this._domBuilt) return;
 
         this.panel?.classList.remove('open');
-        this.backdrop?.classList.remove('open');
         this.miniHud?.classList.remove('visible');
+        this.miniHud?.classList.remove('dragging');
         this.osd?.classList.remove('visible');
+        this._lowerPopover();
 
         if (this.host?.parentElement) {
             this.host.parentElement.removeChild(this.host);
@@ -3059,7 +3188,7 @@ class VideoEnhancerHUD {
         const vals = this.currentSettings.presets?.[activeKey] || PRESET_DEFAULTS[activeKey] || PRESET_DEFAULTS.balanced;
         const isPerf = Boolean(this.currentSettings.performanceMode);
 
-        const sliderKeys = ['brightness', 'contrast', 'saturate', 'vibrance', 'shadowBoost', 'highlights', 'sharpness', 'warmth', 'tint'];
+        const sliderKeys = ['brightness', 'contrast', 'saturate', 'vibrance', 'shadowBoost', 'highlights', 'gamma', 'sharpness', 'warmth', 'tint'];
         sliderKeys.forEach(key => {
             const slider = this.shadow.getElementById(`ve-slider-${key}`);
             if (slider && vals[key] !== undefined) {
@@ -3067,7 +3196,7 @@ class VideoEnhancerHUD {
                 this.updateValueDisplay(key, vals[key]);
                 this.updateSliderFill(slider, vals[key]);
             }
-            if (slider && (key === 'shadowBoost' || key === 'highlights' || key === 'sharpness')) {
+            if (slider && (key === 'shadowBoost' || key === 'highlights' || key === 'gamma' || key === 'sharpness')) {
                 const row = slider.closest('.ve-control-row');
                 const resetBtn = row?.querySelector('.ve-btn-slider-reset');
                 if (row) {
@@ -3103,21 +3232,23 @@ class VideoEnhancerHUD {
             const slider = this.shadow.getElementById(`ve-slider-${key}`);
             if (!slider || slider.disabled) return;
 
+            const isGamma = key === 'gamma';
             const currentVal = parseInt(slider.value, 10);
             const input = document.createElement('input');
             input.type = 'number';
             input.className = 've-control-val-input';
-            input.value = currentVal;
-            input.min = slider.min;
-            input.max = slider.max;
+            input.value = isGamma ? (currentVal / 100).toFixed(2) : currentVal;
+            input.min = isGamma ? (parseInt(slider.min, 10) / 100).toString() : slider.min;
+            input.max = isGamma ? (parseInt(slider.max, 10) / 100).toString() : slider.max;
+            if (isGamma) input.step = '0.05';
 
             labelEl.replaceWith(input);
             input.focus();
             input.select();
 
             const commitValue = () => {
-                let newVal = parseInt(input.value, 10);
-                if (isNaN(newVal)) newVal = currentVal;
+                const raw = parseFloat(input.value);
+                let newVal = Number.isFinite(raw) ? (isGamma ? Math.round(raw * 100) : Math.round(raw)) : currentVal;
                 newVal = clamp(newVal, parseInt(slider.min, 10), parseInt(slider.max, 10));
 
                 slider.value = newVal;
@@ -3129,7 +3260,7 @@ class VideoEnhancerHUD {
                 ev.stopPropagation();
                 if (ev.key === 'Enter') input.blur();
                 if (ev.key === 'Escape') {
-                    input.value = currentVal;
+                    input.value = isGamma ? (currentVal / 100).toFixed(2) : currentVal;
                     input.blur();
                 }
             });
@@ -3144,6 +3275,7 @@ class VideoEnhancerHUD {
 
         if (key === 'warmth') el.textContent = `${val > 0 ? '+' : ''}${val}°`;
         else if (key === 'tint') el.textContent = val === 0 ? 'Off' : `${val > 0 ? '+' : ''}${val}`;
+        else if (key === 'gamma') el.textContent = (val / 100).toFixed(2);
         else if (key === 'sharpness' || key === 'shadowBoost' || key === 'highlights' || key === 'vibrance') {
             el.textContent = val === 0 ? 'Off' : `${val}%`;
         } else {
@@ -3295,14 +3427,21 @@ class VideoEnhancerHUD {
         this.mount(true);
         if (!this.osd || !this.osdText) return;
 
+        this._osdVisible = true;
+        clearTimeout(this._hostHideTimer);
+        this.syncHostVisibility();
+
         this.osdText.textContent = sub ? `${title} · ${sub}` : title;
         this.osd.classList.add('visible');
 
         clearTimeout(this.osdTimer);
         this.osdTimer = setTimeout(() => {
-            this.osd.classList.remove('visible');
+            this._osdVisible = false;
+            this.osd?.classList.remove('visible');
             if (!this.isHudEnabled() && !this.isOpen) {
                 this.unmount();
+            } else {
+                this.syncHostVisibility();
             }
         }, 1600);
     }
@@ -3647,11 +3786,13 @@ class VideoEnhancerHUD {
         this.renderPresetButtons();
 
         this.isOpen = true;
+        this._miniVisible = false;
         this.isMiniHovered = false;
         clearTimeout(this.mouseIdleTimer);
+        clearTimeout(this._hostHideTimer);
 
+        this.syncHostVisibility();
         this.panel?.classList.add('open');
-        this.backdrop?.classList.add('open');
 
         // Anchor tweak panel directly where the Mini HUD is located before hiding Mini HUD
         this.applySavedPosition();
@@ -3660,19 +3801,19 @@ class VideoEnhancerHUD {
         this.miniHud?.classList.remove('visible');
         if (this.miniHud) this.miniHud.style.display = 'none';
 
-        try {
-            window.focus();
-        } catch (_) {}
         if (this.panel) {
             this.panel.tabIndex = -1;
-            this.panel.focus();
+            try {
+                this.panel.focus({ preventScroll: true });
+            } catch (_) {
+                this.panel.focus();
+            }
         }
     }
 
     closeTweakPanel() {
         this.isOpen = false;
         this.panel?.classList.remove('open');
-        this.backdrop?.classList.remove('open');
         if (this.miniHud) {
             this.miniHud.style.display = '';
             this.miniHud.classList.remove('hidden');
