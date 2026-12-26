@@ -138,13 +138,21 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
 
     const { filterEl, toneR, toneG, toneB, vMat } = _svgElements;
 
-    // 1. Single-Pass Unified Tone Curve: Combines Gamma, HDR Shadow Boost & Filmic Highlight Rolloff into a single 1D GPU lookup
+    // 1. Single-Pass Unified Tone Curve: Combines Gamma, HDR Shadow Boost, Filmic Highlight Rolloff & Cinematic Split-Tone into one 1D GPU lookup
     // Lifts low shadows (RGB 5..60) while preserving true black at 0 and cleanly rolling off peaks at 1.0
+    const hasSplitTone = normMode === "cinematic" && Math.abs(normWarmth) > 0.5;
+    const prevSplitTone = state.currentWarmthMode === "cinematic" && Math.abs(state.currentWarmth || 0) > 0.5;
     if (
-        (normShadowBoost !== state.currentShadowBoost || normHighlights !== state.currentHighlights || normGamma !== state.currentGamma) &&
+        (
+            normShadowBoost !== state.currentShadowBoost ||
+            normHighlights !== state.currentHighlights ||
+            normGamma !== state.currentGamma ||
+            hasSplitTone !== prevSplitTone ||
+            (hasSplitTone && normWarmth !== state.currentWarmth)
+        ) &&
         toneR
     ) {
-        if (normShadowBoost <= 0 && normHighlights <= 0 && normGamma === 100) {
+        if (normShadowBoost <= 0 && normHighlights <= 0 && normGamma === 100 && !hasSplitTone) {
             for (const el of [toneR, toneG, toneB]) {
                 if (el) {
                     el.setAttribute("type", "identity");
@@ -155,8 +163,11 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
             const sbStr = normShadowBoost / 100;
             const hlStr = normHighlights / 100;
             const gammaExp = 100 / normGamma;
+            const splitAmt = hasSplitTone ? clamp(normWarmth / 30, -1, 1) * 0.045 : 0;
             const knee = 0.18;
-            const tablePoints = [];
+            const ptsR = [];
+            const ptsG = [];
+            const ptsB = [];
 
             for (let i = 0; i <= 32; i++) {
                 const x = i / 32.0;
@@ -176,11 +187,25 @@ function updateSVGFiltersInPlace(sharpness, warmth, warmthMode = WARMTH_MODE.SIM
                 }
 
                 y = Math.max(0.0, Math.min(1.0, y));
-                tablePoints.push(y.toFixed(4));
+                if (splitAmt !== 0) {
+                    // Cool teal shadows, warm amber highlights; anchored at input x = 0 (black), 0.5 (midtone), and 1.0 (white)
+                    const split = Math.sin(x * Math.PI * 2);
+                    ptsR.push(Math.max(0.0, Math.min(1.0, y - splitAmt * split)).toFixed(4));
+                    ptsG.push(Math.max(0.0, Math.min(1.0, y - splitAmt * 0.15 * split)).toFixed(4));
+                    ptsB.push(Math.max(0.0, Math.min(1.0, y + splitAmt * split)).toFixed(4));
+                } else {
+                    const val = y.toFixed(4);
+                    ptsR.push(val);
+                    ptsG.push(val);
+                    ptsB.push(val);
+                }
             }
 
-            const tableValuesStr = tablePoints.join(" ");
-            for (const el of [toneR, toneG, toneB]) {
+            const strR = ptsR.join(" ");
+            const strG = hasSplitTone ? ptsG.join(" ") : strR;
+            const strB = hasSplitTone ? ptsB.join(" ") : strR;
+            const channelTables = [[toneR, strR], [toneG, strG], [toneB, strB]];
+            for (const [el, tableValuesStr] of channelTables) {
                 if (el) {
                     el.setAttribute("type", "table");
                     el.setAttribute("tableValues", tableValuesStr);
@@ -291,7 +316,9 @@ function buildFilterString(values, performanceMode = false) {
     const effectiveSaturate = performanceMode ? saturate + (vibrance * 0.30) : saturate;
 
     const warmth = getNumericValue(values.warmth, 0);
+    const warmthMode = values.warmthMode === WARMTH_MODE.CINEMATIC ? WARMTH_MODE.CINEMATIC : WARMTH_MODE.SIMPLE;
     const tint = getNumericValue(values.tint, 0);
+    const hasCinematicSplitTone = !performanceMode && warmthMode === WARMTH_MODE.CINEMATIC && Math.abs(warmth) > 0.5;
 
     const filters = [];
 
@@ -301,6 +328,7 @@ function buildFilterString(values, performanceMode = false) {
         sharpness > 0 ||
         highlights > 0.5 ||
         Math.abs(gamma - 100) >= 1 ||
+        hasCinematicSplitTone ||
         vibrance > 0.5
     );
     if (needsSvg) {
@@ -315,12 +343,13 @@ function buildFilterString(values, performanceMode = false) {
 
     // Instant pure CSS GPU color temperature & tint for zero-latency 60fps response
     if (Math.abs(warmth) > 0.5) {
-        if (warmth > 0) {
-            const sepiaPct = clamp(warmth * 0.45, 0, 50).toFixed(2);
-            const hueDeg = (-warmth * 0.4).toFixed(2);
+        const cssWarmth = hasCinematicSplitTone ? warmth * 0.5 : warmth;
+        if (cssWarmth > 0) {
+            const sepiaPct = clamp(cssWarmth * 0.45, 0, 50).toFixed(2);
+            const hueDeg = (-cssWarmth * 0.4).toFixed(2);
             filters.push(`sepia(${sepiaPct}%)`, `hue-rotate(${hueDeg}deg)`);
         } else {
-            const hueDeg = (warmth * 0.8).toFixed(2);
+            const hueDeg = (cssWarmth * 0.8).toFixed(2);
             filters.push(`hue-rotate(${hueDeg}deg)`);
         }
     }

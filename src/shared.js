@@ -15,12 +15,12 @@ const WARMTH_MODE = {
 };
 
 const PRESET_DEFAULTS = {
-    anime: { brightness: 100, contrast: 110, saturate: 130, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 16, shadowBoost: 25, highlights: 10, gamma: 100, tint: 0, vibrance: 20 },
-    balanced: { brightness: 101, contrast: 107, saturate: 110, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 0, shadowBoost: 14, highlights: 14, gamma: 100, tint: 0, vibrance: 12 },
-    vivid: { brightness: 103, contrast: 115, saturate: 122, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 18, shadowBoost: 18, highlights: 24, gamma: 100, tint: 0, vibrance: 20 },
-    cinema: { brightness: 100, contrast: 112, saturate: 106, warmth: 7, warmthMode: WARMTH_MODE.CINEMATIC, sharpness: 0, shadowBoost: 18, highlights: 28, gamma: 100, tint: -2, vibrance: 8 },
-    gaming: { brightness: 104, contrast: 115, saturate: 116, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 20, shadowBoost: 38, highlights: 20, gamma: 100, tint: 0, vibrance: 18 },
-    image: { brightness: 102, contrast: 112, saturate: 114, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 24, shadowBoost: 28, highlights: 25, gamma: 100, tint: 0, vibrance: 16 }
+    anime: { brightness: 100, contrast: 110, saturate: 126, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 14, shadowBoost: 14, highlights: 10, gamma: 100, tint: 0, vibrance: 22 },
+    balanced: { brightness: 101, contrast: 107, saturate: 110, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 0, shadowBoost: 0, highlights: 10, gamma: 100, tint: 0, vibrance: 12 },
+    vivid: { brightness: 102, contrast: 113, saturate: 128, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 14, shadowBoost: 0, highlights: 12, gamma: 100, tint: 0, vibrance: 24 },
+    cinema: { brightness: 101, contrast: 110, saturate: 106, warmth: 7, warmthMode: WARMTH_MODE.CINEMATIC, sharpness: 0, shadowBoost: 0, highlights: 12, gamma: 96, tint: -2, vibrance: 10 },
+    gaming: { brightness: 101, contrast: 112, saturate: 118, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 16, shadowBoost: 0, highlights: 12, gamma: 100, tint: 0, vibrance: 18 },
+    image: { brightness: 101, contrast: 109, saturate: 112, warmth: 0, warmthMode: WARMTH_MODE.SIMPLE, sharpness: 12, shadowBoost: 0, highlights: 12, gamma: 100, tint: 0, vibrance: 16 }
 };
 
 const DEFAULT_PRESET_NAMES = {
